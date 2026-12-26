@@ -22,15 +22,17 @@ data class PermissionsSnapshot(
     val keyboard: Boolean = false,
     val writeSettings: Boolean = false,
     val batteryUnrestricted: Boolean = false,
-    val folderAccess: Boolean = false
+    val folderAccess: Boolean = false,
+    val notificationAccess: Boolean = false
 ) {
     val grantedCount: Int
         get() = listOf(
             microphone, notifications, phoneAndCalls, contacts, sms, bluetooth,
-            accessibility, overlay, keyboard, writeSettings, batteryUnrestricted, folderAccess
+            accessibility, overlay, keyboard, writeSettings, batteryUnrestricted,
+            folderAccess, notificationAccess
         ).count { it }
 
-    val totalCount: Int = 12
+    val totalCount: Int = 13
     val hasCoreControl: Boolean get() = microphone && accessibility
 }
 
@@ -113,7 +115,8 @@ object PermissionManager {
             keyboard = isKeyboardEnabled(context),
             writeSettings = writeSettingsOk,
             batteryUnrestricted = batteryOk,
-            folderAccess = folderOk
+            folderAccess = folderOk,
+            notificationAccess = isNotificationListenerEnabled(context) || WhatsAppNotificationListener.isConnected
         )
     }
 
@@ -125,6 +128,22 @@ object PermissionManager {
                 Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
             ) ?: return false
             enabled.split(':').any { entry ->
+                val cn = ComponentName.unflattenFromString(entry)
+                cn != null && cn.packageName == expected.packageName && cn.className == expected.className
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun isNotificationListenerEnabled(context: Context): Boolean {
+        return try {
+            val expected = ComponentName(context, WhatsAppNotificationListener::class.java)
+            val flat = Settings.Secure.getString(
+                context.contentResolver,
+                "enabled_notification_listeners"
+            ) ?: return false
+            flat.split(':').any { entry ->
                 val cn = ComponentName.unflattenFromString(entry)
                 cn != null && cn.packageName == expected.packageName && cn.className == expected.className
             }

@@ -243,5 +243,8 @@ data class OmniSettings(
     val currentVersion: String = "v2.0.0",
     val mountedWidgetsJson: String = "[]",
     val safTreeUri: String = "",
-    val hasSeenPermissionsPrompt: Boolean = false
+    val hasSeenPermissionsPrompt: Boolean = false,
+    val waAutoReplyEnabled: Boolean = true,
+    val waGroupAutoReply: Boolean = false,
+    val waAutoReplyTemplate: String = "হ্যালো {sender}, আমি এখন একটু ব্যস্ত। আমার অ্যাসিস্ট্যান্ট মেসেজটা দেখে নিয়েছে, শীঘ্রই রিপ্লাই দেবো!"
 )

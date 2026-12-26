@@ -8,23 +8,40 @@ import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import android.view.KeyEvent
+import com.example.data.SafFileManager
 import com.example.data.ThemePreset
 import com.example.service.LiveVoiceForegroundService
 import com.example.service.LiveVoiceState
 import com.example.service.OmniAccessibilityService
 import com.example.service.OmniCallService
+import com.example.service.PermissionManager
+import com.example.service.ReminderScheduler
 import com.example.service.VoiceStateBus
+import com.example.service.WhatsAppNotificationListener
+
+data class ReminderToSave(
+    val title: String,
+    val triggerAtMs: Long,
+    val isAlarm: Boolean
+)
 
 data class OsCommandResult(
     val handled: Boolean,
     val confirmationSpeech: String = "",
     val newTheme: ThemePreset? = null,
-    val actionSummary: String = ""
+    val actionSummary: String = "",
+    val reminderToSave: ReminderToSave? = null,
+    val waAutoReplyToggle: Boolean? = null,
+    val waSummaryPrompt: String? = null
 )
 
 object OsCommandDispatcher {
 
-    fun tryDispatch(context: Context, utterance: String): OsCommandResult {
+    fun tryDispatch(
+        context: Context,
+        utterance: String,
+        safTreeUri: String = ""
+    ): OsCommandResult {
         val lower = utterance.lowercase().trim()
         val a11y = OmniAccessibilityService.instance
 
@@ -45,7 +62,158 @@ object OsCommandDispatcher {
             return OsCommandResult(true, "ঠিক আছে, ভয়েস বন্ধ করে দিলাম। ডাকলেই আবার আসবো!", actionSummary = "Stop Voice")
         }
 
-        // 2. Global Navigation (Back / Home / Recents / Notifications / Quick Settings)
+        // 2. WhatsApp Auto-Reply Toggle
+        if ((lower.contains("অটো রিপ্লাই") || lower.contains("auto reply") || lower.contains("autoreply")) &&
+            (lower.contains("চালু") || lower.contains("অন") || lower.contains("on") || lower.contains("enable"))
+        ) {
+            WhatsAppNotificationListener.autoReplyEnabled = true
+            val needAccess = !PermissionManager.isNotificationListenerEnabled(context) && !WhatsAppNotificationListener.isConnected
+            val msg = if (needAccess) {
+                "WhatsApp অটো-রিপ্লাই চালু করেছি। মেসেজ পড়ার জন্য পারমিশন সেন্টার থেকে 'Notification Reader' পারমিশনটা একবার অন করে দাও।"
+            } else {
+                "WhatsApp অটো-রিপ্লাই চালু করে দিলাম! কেউ মেসেজ দিলে আমি নিজেই উত্তর দিয়ে দেবো।"
+            }
+            return OsCommandResult(true, msg, actionSummary = "WA Auto-Reply ON", waAutoReplyToggle = true)
+        }
+        if ((lower.contains("অটো রিপ্লাই") || lower.contains("auto reply") || lower.contains("autoreply")) &&
+            (lower.contains("বন্ধ") || lower.contains("অফ") || lower.contains("off") || lower.contains("disable"))
+        ) {
+            WhatsAppNotificationListener.autoReplyEnabled = false
+            return OsCommandResult(true, "WhatsApp অটো-রিপ্লাই বন্ধ করে দিলাম।", actionSummary = "WA Auto-Reply OFF", waAutoReplyToggle = false)
+        }
+
+        // 3. WhatsApp Group / Inbox Reading & AI Summary
+        if (lower.contains("গ্রুপের মেসেজ") || lower.contains("হোয়াটসঅ্যাপ গ্রুপ") || lower.contains("ওয়াটসঅ্যাপ গ্রুপ") ||
+            lower.contains("মেসেজ সামারি") || lower.contains("কে মেসেজ দিল") || lower.contains("মেসেজ পড়ো") ||
+            lower.contains("whatsapp summary") || lower.contains("read whatsapp") || lower.contains("group summary")
+        ) {
+            val needAccess = !PermissionManager.isNotificationListenerEnabled(context) && !WhatsAppNotificationListener.isConnected
+            if (needAccess) {
+                return OsCommandResult(
+                    true,
+                    "WhatsApp মেসেজ ও গ্রুপ পড়ার জন্য পারমিশন সেটআপ থেকে 'Notification Reader' চালু করে দাও।",
+                    actionSummary = "Need Notification Access"
+                )
+            }
+            val onlyGroups = lower.contains("গ্রুপ") || lower.contains("group")
+            val (count, digest) = WhatsAppNotificationListener.buildDigestForAi(onlyGroups = onlyGroups)
+            if (count == 0) {
+                return OsCommandResult(
+                    true,
+                    if (onlyGroups) "এখনো কোনো নতুন WhatsApp গ্রুপ মেসেজ ধরা পড়েনি। মেসেজ এলেই আমি পড়ে সামারি দেবো!"
+                    else "এখনো কোনো নতুন WhatsApp মেসেজ আসেনি।",
+                    actionSummary = "WA Summary (0 msgs)"
+                )
+            }
+            val prompt = buildString {
+                append("Analyze these recent WhatsApp ")
+                append(if (onlyGroups) "group " else "")
+                append("messages and give a crisp, friendly Bengali summary in 2-4 short spoken sentences highlighting key updates, questions, or urgent actions:\n")
+                append(digest)
+            }
+            return OsCommandResult(
+                true,
+                "মোট $count টি WhatsApp মেসেজ পেয়েছি:\n${digest.take(260)}",
+                actionSummary = "WA Summary ($count msgs)",
+                waSummaryPrompt = prompt
+            )
+        }
+
+        // 4. WhatsApp Send / Reply Message
+        val waSendParsed = parseWhatsAppSendCommand(utterance, lower)
+        if (waSendParsed != null) {
+            val (recipient, msgBody) = waSendParsed
+            val (_, replySpeech) = WhatsAppNotificationListener.sendWhatsAppMessage(context, recipient, msgBody, autoTapSend = true)
+            return OsCommandResult(true, replySpeech, actionSummary = "WA Send -> $recipient")
+        }
+
+        // 5. Real Alarms, Timers, Reminders & Tasks
+        if (lower.contains("এলার্ম") || lower.contains("অ্যালার্ম") || lower.contains("alarm")) {
+            val spec = ReminderScheduler.parseTime(utterance, defaultMinutesAhead = 30)
+            val clockOk = ReminderScheduler.setSystemAlarm(context, spec)
+            val reqId = (System.currentTimeMillis() % 100000).toInt()
+            ReminderScheduler.scheduleReminderNotification(context, reqId, spec.label, spec.triggerAtMs)
+            val timeStr = ReminderScheduler.formatTime(spec.triggerAtMs)
+            val msg = if (clockOk) {
+                "$timeStr-এর জন্য এলার্ম সেট করে দিলাম (${spec.label})!"
+            } else {
+                "ক্লক অ্যাপ খুলে দেওয়া যায়নি, তবে $timeStr-এ আমার রিমাইন্ডার নোটিফিকেশন দিয়ে দেবো!"
+            }
+            return OsCommandResult(
+                true,
+                msg,
+                actionSummary = "Alarm $timeStr",
+                reminderToSave = ReminderToSave(spec.label, spec.triggerAtMs, isAlarm = true)
+            )
+        }
+        if (lower.contains("টাইমার") || lower.contains("timer")) {
+            val spec = ReminderScheduler.parseTime(utterance, defaultMinutesAhead = 5)
+            val seconds = if (spec.isRelative) spec.relativeSeconds else 300
+            val ok = ReminderScheduler.setSystemTimer(context, seconds, spec.label)
+            val reqId = (System.currentTimeMillis() % 100000).toInt()
+            val fireAt = System.currentTimeMillis() + seconds * 1000L
+            ReminderScheduler.scheduleReminderNotification(context, reqId, spec.label, fireAt)
+            val mins = seconds / 60
+            val msg = if (ok) {
+                if (mins >= 1) "$mins মিনিটের টাইমার চালু করে দিলাম!" else "$seconds সেকেন্ডের টাইমার চালু করে দিলাম!"
+            } else {
+                "ইন-অ্যাপ রিমাইন্ডার টাইমার সেট করে দিলাম!"
+            }
+            return OsCommandResult(
+                true,
+                msg,
+                actionSummary = "Timer ${seconds}s",
+                reminderToSave = ReminderToSave("টাইমার: ${spec.label}", fireAt, isAlarm = true)
+            )
+        }
+        if (lower.contains("মনে করিয়ে") || lower.contains("মনে করাই") || lower.contains("রিমাইন্ডার") ||
+            lower.contains("remind") || lower.contains("টাস্ক সেট") || lower.contains("টাস্ক যোগ") ||
+            lower.contains("কাজ যোগ") || lower.contains("add task") || lower.contains("create task")
+        ) {
+            val spec = ReminderScheduler.parseTime(utterance, defaultMinutesAhead = 15)
+            val reqId = (System.currentTimeMillis() % 100000).toInt()
+            ReminderScheduler.scheduleReminderNotification(context, reqId, spec.label, spec.triggerAtMs)
+            val timeStr = ReminderScheduler.formatTime(spec.triggerAtMs)
+            return OsCommandResult(
+                true,
+                "ঠিক আছে! '$timeStr'-এ '${spec.label}' মনে করিয়ে দেবো এবং Tasks লিস্টে যোগ করে দিলাম।",
+                actionSummary = "Reminder: ${spec.label}",
+                reminderToSave = ReminderToSave(spec.label, spec.triggerAtMs, isAlarm = false)
+            )
+        }
+
+        // 6. Real Phone Files (SAF) via Voice Commands
+        if (lower.contains("ফাইল তৈরি") || lower.contains("নোট ফাইল") || lower.contains("create file")) {
+            if (safTreeUri.isBlank()) {
+                return OsCommandResult(
+                    true,
+                    "ফোনের আসল ফাইল তৈরি করতে আগে Control -> Phone Files বা পারমিশন সেন্টার থেকে ফোল্ডার অ্যাক্সেস দাও।",
+                    actionSummary = "File Create (Need SAF)"
+                )
+            }
+            val body = utterance
+                .replace(Regex("(?i)(ফাইল তৈরি করো|ফাইল তৈরি|নোট ফাইল বানাও|create file)"), "")
+                .trim()
+                .ifBlank { "OmniPersona voice note (${ReminderScheduler.formatTime(System.currentTimeMillis())})" }
+            val fileName = "omni_${System.currentTimeMillis() % 10000}.txt"
+            val (created, err) = SafFileManager.createFile(context, safTreeUri, fileName, "text/plain", body)
+            return if (created != null) {
+                OsCommandResult(true, "'${created.name}' ফাইলটা তৈরি করে লিখে দিলাম!", actionSummary = "Created ${created.name}")
+            } else {
+                OsCommandResult(true, err ?: "ফাইল তৈরি করতে পারিনি।", actionSummary = "File Create Failed")
+            }
+        }
+        if (lower.contains("ফাইল লিস্ট") || lower.contains("ফাইল দেখাও") || lower.contains("list files")) {
+            if (safTreeUri.isBlank()) {
+                return OsCommandResult(true, "আগে ফোল্ডার অ্যাক্সেস দাও, তারপর ফাইলগুলো পড়ে শোনাবো।", actionSummary = "List Files (Need SAF)")
+            }
+            val files = SafFileManager.listFiles(context, safTreeUri)
+            val msg = if (files.isEmpty()) "ফোল্ডারটা খালি আছে।"
+            else "ফোল্ডারে ${files.size} টি ফাইল আছে: ${files.take(6).joinToString(", ") { it.name }}"
+            return OsCommandResult(true, msg, actionSummary = "List ${files.size} files")
+        }
+
+        // 7. Global Navigation (Back / Home / Recents / Notifications / Quick Settings)
         if (lower.contains("পিছনে যাও") || lower.contains("ব্যাক করো") || lower == "back" || lower.contains("go back")) {
             val ok = a11y?.performGlobalNav(AccessibilityService.GLOBAL_ACTION_BACK, "Back") ?: false
             return OsCommandResult(
@@ -87,7 +255,7 @@ object OsCommandDispatcher {
             )
         }
 
-        // 3. YouTube Search
+        // 8. YouTube Search
         val ytSearchQuery = extractYouTubeSearchQuery(utterance, lower)
         if (!ytSearchQuery.isNullOrBlank()) {
             val launched = launchYouTubeSearch(context, ytSearchQuery)
@@ -98,29 +266,21 @@ object OsCommandDispatcher {
             )
         }
 
-        // 4. Media & Video Controls (Seek / Pause / Play / Next / Previous / Volume)
+        // 9. Media & Video Controls
         if (lower.contains("এগিয়ে দাও") || lower.contains("সামনে টানো") || lower.contains("সামনে এগিয়ে") ||
             lower.contains("forward") || lower.contains("skip ")
         ) {
             val sec = extractSeconds(utterance, defaultSec = 30)
             val gestureOk = a11y?.doubleTapSeek(forward = true, seconds = sec) ?: false
             dispatchMediaKey(context, KeyEvent.KEYCODE_MEDIA_FAST_FORWARD)
-            val msg = if (gestureOk) {
-                "ভিডিওটা প্রায় $sec সেকেন্ড সামনে এগিয়ে দিলাম!"
-            } else {
-                "মিডিয়া ফরওয়ার্ড সিগন্যাল পাঠালাম। ইউটিউবে ট্যাপ করে এগিয়ে নিতে Accessibility চালু করো।"
-            }
+            val msg = if (gestureOk) "ভিডিওটা প্রায় $sec সেকেন্ড সামনে এগিয়ে দিলাম!" else "মিডিয়া ফরওয়ার্ড সিগন্যাল পাঠালাম।"
             return OsCommandResult(true, msg, actionSummary = "Seek +${sec}s")
         }
         if (lower.contains("পিছনে টানো") || lower.contains("পিছিয়ে দাও") || lower.contains("rewind")) {
             val sec = extractSeconds(utterance, defaultSec = 10)
             val gestureOk = a11y?.doubleTapSeek(forward = false, seconds = sec) ?: false
             dispatchMediaKey(context, KeyEvent.KEYCODE_MEDIA_REWIND)
-            val msg = if (gestureOk) {
-                "ভিডিওটা প্রায় $sec সেকেন্ড পিছনে নিয়ে গেলাম!"
-            } else {
-                "মিডিয়া রিওয়াইন্ড সিগন্যাল পাঠালাম।"
-            }
+            val msg = if (gestureOk) "ভিডিওটা প্রায় $sec সেকেন্ড পিছনে নিয়ে গেলাম!" else "মিডিয়া রিওয়াইন্ড সিগন্যাল পাঠালাম।"
             return OsCommandResult(true, msg, actionSummary = "Seek -${sec}s")
         }
         if (lower.contains("পজ করো") || lower.contains("ভিডিও থামাও") || lower.contains("pause")) {
@@ -129,9 +289,8 @@ object OsCommandDispatcher {
             VoiceStateBus.appendLog("Media Pause dispatched")
             return OsCommandResult(true, "ভিডিও পজ করে দিলাম!", actionSummary = "Media Pause")
         }
-        if (lower.contains("প্লে করো") || lower.contains("চালাও") && (lower.contains("আবার") || lower.contains("ভিডিওটা")) &&
-            !lower.contains("প্রথম") && !lower.contains("দ্বিতীয়") && !lower.contains("তৃতীয়") && !lower.contains("নিচের")
-            || lower == "play" || lower.contains("resume")
+        if (lower.contains("প্লে করো") || lower == "play" || lower.contains("resume") ||
+            (lower.contains("আবার") && lower.contains("চালাও"))
         ) {
             dispatchMediaKey(context, KeyEvent.KEYCODE_MEDIA_PLAY)
             a11y?.clickAnyMatching(listOf("Play video", "Play", "প্লে"))
@@ -141,13 +300,11 @@ object OsCommandDispatcher {
         if (lower.contains("পরের ভিডিও") || lower.contains("নেক্সট ভিডিও") || lower.contains("next video") || lower == "next") {
             dispatchMediaKey(context, KeyEvent.KEYCODE_MEDIA_NEXT)
             a11y?.clickAnyMatching(listOf("Next video", "Next"))
-            VoiceStateBus.appendLog("Media Next dispatched")
             return OsCommandResult(true, "পরের ভিডিওতে নিয়ে গেলাম!", actionSummary = "Media Next")
         }
         if (lower.contains("আগের ভিডিও") || lower.contains("previous video") || lower == "previous") {
             dispatchMediaKey(context, KeyEvent.KEYCODE_MEDIA_PREVIOUS)
             a11y?.clickAnyMatching(listOf("Previous video", "Previous"))
-            VoiceStateBus.appendLog("Media Previous dispatched")
             return OsCommandResult(true, "আগের ভিডিওতে ফিরে গেলাম!", actionSummary = "Media Previous")
         }
         if (lower.contains("ভলিউম বাড়াও") || lower.contains("সাউন্ড বাড়াও") || lower.contains("volume up")) {
@@ -163,9 +320,9 @@ object OsCommandDispatcher {
             return OsCommandResult(true, "মিডিয়া সাউন্ড মিউট করে দিলাম!", actionSummary = "Volume Mute")
         }
 
-        // 5. Screen Reading
+        // 10. Screen Reading
         if (lower.contains("স্ক্রিনে কী আছে") || lower.contains("স্ক্রিন পড়ো") || lower.contains("স্ক্রিন দেখো") ||
-            lower.contains("what's on screen") || lower.contains("read screen")
+            lower.contains("স্ক্রিন দেখে") || lower.contains("what's on screen") || lower.contains("read screen")
         ) {
             if (a11y == null) {
                 return OsCommandResult(
@@ -175,11 +332,10 @@ object OsCommandDispatcher {
                 )
             }
             val summary = a11y.captureScreenSnapshot()
-            val spoken = "স্ক্রিনে যা দেখছি: ${summary.take(180)}"
-            return OsCommandResult(true, spoken, actionSummary = "Read Screen")
+            return OsCommandResult(true, "স্ক্রিনে যা দেখছি: ${summary.take(180)}", actionSummary = "Read Screen")
         }
 
-        // 6. Ordinal Content Item Click (1st/2nd/3rd YouTube video or post)
+        // 11. Ordinal Content Item Click
         val ordinalIndex = parseOrdinalIndex(lower)
         if (ordinalIndex != null && (lower.contains("ভিডিও") || lower.contains("পোস্ট") || lower.contains("video") || lower.contains("post") || lower.contains("ওপেন") || lower.contains("চালাও") || lower.contains("ক্লিক"))) {
             val ok = a11y?.clickNthContentCard(ordinalIndex) ?: false
@@ -187,7 +343,7 @@ object OsCommandDispatcher {
             return OsCommandResult(true, msg, actionSummary = "Open Item #$ordinalIndex")
         }
 
-        // 7. Comment / Send / Post / Clear / Tap / Type
+        // 12. Comment / Send / Post / Clear / Tap / Type
         val commentPrefixes = listOf("একে কমেন্ট করো ", "কমেন্ট করো ", "মন্তব্য লেখো ", "comment ")
         for (prefix in commentPrefixes) {
             val idx = lower.indexOf(prefix)
@@ -246,30 +402,30 @@ object OsCommandDispatcher {
             }
         }
 
-        // 8. Scroll commands
-        if (lower.contains("স্ক্রল নিচে") || lower.contains("নিচে স্ক্রল") || lower.contains("স্ক্রল করো") || lower.contains("scroll down")) {
+        // 13. Scroll commands
+        if (lower.contains("স্ক্রল নিচে") || lower.contains("নিচে স্ক্রল") || lower.contains("স্ক্রল করো") || lower.contains("নিচে যাও") || lower.contains("scroll down") || lower == "scroll") {
             val ok = a11y?.scrollScreen(forward = true) ?: false
             val msg = if (ok) "স্ক্রল করে দিলাম! আর কিছু?" else "Accessibility সার্ভিসটা চালু করলে আমি সরাসরি স্ক্রল করতে পারবো।"
             return OsCommandResult(true, msg, actionSummary = "Scroll Down")
         }
-        if (lower.contains("স্ক্রল উপরে") || lower.contains("উপরে স্ক্রল") || lower.contains("scroll up")) {
+        if (lower.contains("স্ক্রল উপরে") || lower.contains("উপরে স্ক্রল") || lower.contains("উপরে যাও") || lower.contains("scroll up")) {
             val ok = a11y?.scrollScreen(forward = false) ?: false
             val msg = if (ok) "উপরে স্ক্রল করে দিয়েছি!" else "Accessibility পারমিশন চালু করা লাগবে।"
             return OsCommandResult(true, msg, actionSummary = "Scroll Up")
         }
 
-        // 9. System Settings Panels & Brightness
-        if (lower.contains("ওয়াইফাই") || lower.contains("wifi") || lower.contains("ইন্টারনেট সেটিংস")) {
+        // 14. System Settings Panels & Brightness
+        if (lower.contains("ওয়াইফাই") || lower.contains("ওয়াইফাই") || lower.contains("wifi") || lower.contains("ইন্টারনেট সেটিংস")) {
             val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 Intent(Settings.Panel.ACTION_INTERNET_CONNECTIVITY)
             } else {
                 Intent(Settings.ACTION_WIFI_SETTINGS)
             }
-            val ok = safeStartActivity(context, intent)
+            val ok = OmniAccessibilityService.startActivitySafely(context, intent)
             return OsCommandResult(true, if (ok) "ওয়াই-ফাই ও ইন্টারনেট প্যানেল খুলে দিলাম!" else "সেটিংস খুলতে পারিনি।", actionSummary = "Wi-Fi Panel")
         }
         if (lower.contains("ব্লুটুথ") || lower.contains("bluetooth")) {
-            val ok = safeStartActivity(context, Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
+            val ok = OmniAccessibilityService.startActivitySafely(context, Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
             return OsCommandResult(true, if (ok) "ব্লুটুথ সেটিংস খুলে দিলাম!" else "সেটিংস খুলতে পারিনি।", actionSummary = "Bluetooth Settings")
         }
         if (lower.contains("ব্রাইটনেস বাড়াও") || lower.contains("আলো বাড়াও") || lower.contains("brightness up")) {
@@ -279,15 +435,15 @@ object OsCommandDispatcher {
             return adjustBrightness(context, increase = false)
         }
         if (lower.contains("ডিসপ্লে সেটিংস") || lower.contains("display settings")) {
-            val ok = safeStartActivity(context, Intent(Settings.ACTION_DISPLAY_SETTINGS))
+            val ok = OmniAccessibilityService.startActivitySafely(context, Intent(Settings.ACTION_DISPLAY_SETTINGS))
             return OsCommandResult(true, if (ok) "ডিসপ্লে সেটিংস খুলে দিলাম!" else "সেটিংস খুলতে পারিনি।", actionSummary = "Display Settings")
         }
         if (lower.contains("সাউন্ড সেটিংস") || lower.contains("sound settings")) {
-            val ok = safeStartActivity(context, Intent(Settings.ACTION_SOUND_SETTINGS))
+            val ok = OmniAccessibilityService.startActivitySafely(context, Intent(Settings.ACTION_SOUND_SETTINGS))
             return OsCommandResult(true, if (ok) "সাউন্ড সেটিংস খুলে দিলাম!" else "সেটিংস খুলতে পারিনি।", actionSummary = "Sound Settings")
         }
 
-        // 10. Call control
+        // 15. Call control
         if (lower.contains("কল ধরো") || lower.contains("answer call")) {
             val ok = OmniCallService.answerRingingCall(context)
             val msg = if (ok) "কল ধরে নিয়েছি!" else "কল ধরার পারমিশনটা চালু নেই।"
@@ -299,7 +455,7 @@ object OsCommandDispatcher {
             return OsCommandResult(true, msg, actionSummary = "End Call")
         }
 
-        // 11. Theme commands
+        // 16. Theme commands
         if (lower.contains("গোল্ড") || lower.contains("সোনালি") || lower.contains("royal gold")) {
             return OsCommandResult(true, "থিমটা রাজকীয় গোল্ড করে দিলাম! কেমন লাগছে?", ThemePreset.ROYAL_GOLD, "Theme -> Royal Gold")
         }
@@ -316,8 +472,12 @@ object OsCommandDispatcher {
             return OsCommandResult(true, "Aurora Neon থিমে ফিরে এলাম!", ThemePreset.AURORA_NEON, "Theme -> Aurora Neon")
         }
 
-        // 12. App launch commands (Bengali + English aliases + dynamic installed apps)
-        if (lower.contains("খোলো") || lower.contains("ওপেন") || lower.contains("open ")) {
+        // 17. Robust App Launch (matches natural Bengali STT: "ওপেন", "খোলো", "খুলে দাও", "চালু করো", "যাও", "khulo", "chalu", "open")
+        val appLaunchTriggers = listOf(
+            "খোলো", "খুলো", "খুলে দাও", "ওপেন", "চালু করো", "এ যাও", "তে যাও", "ে যাও",
+            "open", "launch", "start", "khulo", "kholo", "chalu"
+        )
+        if (appLaunchTriggers.any { lower.contains(it) }) {
             val launched = OmniAccessibilityService.launchAppByName(context, lower)
             if (launched) {
                 return OsCommandResult(true, "অ্যাপটা খুলে দিলাম! আর কী করতে হবে?", actionSummary = "Launch App")
@@ -327,9 +487,36 @@ object OsCommandDispatcher {
         return OsCommandResult(handled = false)
     }
 
+    private fun parseWhatsAppSendCommand(original: String, lower: String): Pair<String, String>? {
+        val patterns = listOf(
+            Regex("(?:হোয়াটসঅ্যাপে|হোয়াটসঅ্যাপে|ওয়াটসঅ্যাপে|ওয়াটসঅ্যাপে|whatsapp)\\s+(.+?)\\s*(?:কে|কে)\\s*(?:মেসেজ দাও|মেসেজ পাঠাও|লিখে দাও|বলো)\\s+(.+)"),
+            Regex("send\\s+whatsapp\\s+to\\s+(.+?)\\s+(?:saying\\s+|that\\s+)?(.+)"),
+            Regex("message\\s+(.+?)\\s+on\\s+whatsapp\\s+(?:saying\\s+)?(.+)")
+        )
+        for (regex in patterns) {
+            val match = regex.find(lower)
+            if (match != null && match.groupValues.size >= 3) {
+                val g1 = match.groups[1]?.range ?: continue
+                val g2 = match.groups[2]?.range ?: continue
+                val recipient = original.substring(g1.first, (g1.last + 1).coerceAtMost(original.length)).trim()
+                val body = original.substring(g2.first, (g2.last + 1).coerceAtMost(original.length)).trim()
+                if (body.isNotBlank()) return recipient to body
+            }
+        }
+        val replyPrefixes = listOf("রিপ্লাই দাও ", "রিপ্লাই করো ", "reply ")
+        for (p in replyPrefixes) {
+            val idx = lower.indexOf(p)
+            if (idx >= 0) {
+                val body = original.substring(idx + p.length).trim()
+                if (body.isNotBlank()) return "" to body
+            }
+        }
+        return null
+    }
+
     private fun extractYouTubeSearchQuery(original: String, lower: String): String? {
         val patterns = listOf(
-            Regex("ইউটিউবে\\s+(.+?)\\s*(?:সার্চ করো|খোঁজো|search)"),
+            Regex("(?:ইউটিউবে|youtube)\\s+(.+?)\\s*(?:সার্চ করো|সার্চ দাও|খোঁজো|খুঁজে দাও|search)"),
             Regex("youtube\\s+search\\s+(.+)"),
             Regex("search\\s+(.+?)\\s+on\\s+youtube")
         )
@@ -347,16 +534,13 @@ object OsCommandDispatcher {
         val uri = Uri.parse("https://www.youtube.com/results?search_query=${Uri.encode(query)}")
         val ytIntent = Intent(Intent.ACTION_VIEW, uri).apply {
             setPackage("com.google.android.youtube")
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        if (safeStartActivity(context, ytIntent)) {
+        if (OmniAccessibilityService.startActivitySafely(context, ytIntent)) {
             VoiceStateBus.appendLog("YouTube Search: $query")
             return true
         }
-        val fallback = Intent(Intent.ACTION_VIEW, uri).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        return safeStartActivity(context, fallback)
+        val fallback = Intent(Intent.ACTION_VIEW, uri)
+        return OmniAccessibilityService.startActivitySafely(context, fallback)
     }
 
     private fun parseOrdinalIndex(lower: String): Int? = when {
@@ -368,21 +552,7 @@ object OsCommandDispatcher {
     }
 
     private fun extractSeconds(text: String, defaultSec: Int = 30): Int {
-        val normalized = text.map { ch ->
-            when (ch) {
-                '০' -> '0'
-                '১' -> '1'
-                '২' -> '2'
-                '৩' -> '3'
-                '৪' -> '4'
-                '৫' -> '5'
-                '৬' -> '6'
-                '৭' -> '7'
-                '৮' -> '8'
-                '৯' -> '9'
-                else -> ch
-            }
-        }.joinToString("")
+        val normalized = ReminderScheduler.normalizeBengaliDigits(text)
         val num = Regex("\\d+").find(normalized)?.value?.toIntOrNull()
         return if (num != null && num in 5..180) num else defaultSec
     }
@@ -407,7 +577,7 @@ object OsCommandDispatcher {
 
     private fun adjustBrightness(context: Context, increase: Boolean): OsCommandResult {
         if (!Settings.System.canWrite(context)) {
-            safeStartActivity(context, Intent(Settings.ACTION_DISPLAY_SETTINGS))
+            OmniAccessibilityService.startActivitySafely(context, Intent(Settings.ACTION_DISPLAY_SETTINGS))
             return OsCommandResult(
                 true,
                 "সরাসরি ব্রাইটনেস বদলাতে Modify Settings পারমিশন চালু করো। আমি ডিসপ্লে সেটিংস খুলে দিলাম।",
@@ -427,16 +597,6 @@ object OsCommandDispatcher {
             )
         } catch (_: Exception) {
             OsCommandResult(true, "ব্রাইটনেস বদলাতে সমস্যা হয়েছে।", actionSummary = "Brightness Error")
-        }
-    }
-
-    private fun safeStartActivity(context: Context, intent: Intent): Boolean {
-        return try {
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            context.startActivity(intent)
-            true
-        } catch (_: Exception) {
-            false
         }
     }
 }

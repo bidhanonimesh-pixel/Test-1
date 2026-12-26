@@ -26,6 +26,7 @@ import com.example.data.OmniSettings
 import com.example.data.PersonaId
 import com.example.data.PhoneFileItem
 import com.example.data.PreferencesStore
+import com.example.data.ReminderTaskEntity
 import com.example.data.SafFileManager
 import com.example.data.SkillEntity
 import com.example.data.SubAgentStep
@@ -34,9 +35,12 @@ import com.example.data.VoiceEngine
 import com.example.service.FloatingOrbOverlayService
 import com.example.service.LiveVoiceForegroundService
 import com.example.service.LiveVoiceState
+import com.example.service.ReminderScheduler
 import com.example.service.VoiceEvent
 import com.example.service.VoiceStateBus
 import com.example.service.VoiceTelemetry
+import com.example.service.WhatsAppMessageRecord
+import com.example.service.WhatsAppNotificationListener
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -88,6 +92,11 @@ class OmniViewModel(application: Application) : AndroidViewModel(application) {
 
     val emotionBuckets: StateFlow<List<EmotionBucketEntity>> = repository.emotionBuckets
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val remindersTasks: StateFlow<List<ReminderTaskEntity>> = repository.remindersTasks
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val waMessages: StateFlow<List<WhatsAppMessageRecord>> = WhatsAppNotificationListener.messages
 
     val voiceTelemetry: StateFlow<VoiceTelemetry> = VoiceStateBus.telemetry
     val osLogs: StateFlow<List<String>> = VoiceStateBus.osLogs
@@ -309,6 +318,54 @@ class OmniViewModel(application: Application) : AndroidViewModel(application) {
                 ttsPitch = s.speechPitch
             )
         }
+        WhatsAppNotificationListener.autoReplyEnabled = s.waAutoReplyEnabled
+        WhatsAppNotificationListener.groupAutoReplyEnabled = s.waGroupAutoReply
+        WhatsAppNotificationListener.autoReplyTemplate = s.waAutoReplyTemplate
+    }
+
+    // Reminders & Tasks actions
+    fun addReminderTask(rawTitle: String, isAlarm: Boolean = false) {
+        val clean = rawTitle.trim()
+        if (clean.isBlank()) return
+        viewModelScope.launch {
+            val spec = ReminderScheduler.parseTime(clean, defaultMinutesAhead = 15)
+            val id = repository.addReminderTask(spec.label, spec.triggerAtMs, isAlarm)
+            val ctx = getApplication<Application>()
+            ReminderScheduler.scheduleReminderNotification(ctx, id.toInt(), spec.label, spec.triggerAtMs)
+            if (isAlarm) {
+                ReminderScheduler.setSystemAlarm(ctx, spec)
+            }
+            _statusBanner.value = "${if (isAlarm) "এলার্ম" else "রিমাইন্ডার"} সেট হয়েছে: ${ReminderScheduler.formatTime(spec.triggerAtMs)}"
+        }
+    }
+
+    fun toggleReminderDone(id: Long, done: Boolean) {
+        viewModelScope.launch { repository.setReminderDone(id, done) }
+    }
+
+    fun deleteReminderTask(id: Long) {
+        viewModelScope.launch { repository.deleteReminder(id) }
+    }
+
+    // WhatsApp Automation actions
+    fun setWaAutoReply(enabled: Boolean) {
+        WhatsAppNotificationListener.autoReplyEnabled = enabled
+        updateSettings { it.copy(waAutoReplyEnabled = enabled) }
+        _statusBanner.value = if (enabled) "WhatsApp অটো-রিপ্লাই চালু" else "WhatsApp অটো-রিপ্লাই বন্ধ"
+    }
+
+    fun setWaGroupAutoReply(enabled: Boolean) {
+        WhatsAppNotificationListener.groupAutoReplyEnabled = enabled
+        updateSettings { it.copy(waGroupAutoReply = enabled) }
+    }
+
+    fun clearWaMessages() {
+        WhatsAppNotificationListener.clearCapturedMessages()
+        _statusBanner.value = "ক্যাপচার করা WhatsApp মেসেজ লিস্ট পরিষ্কার হয়েছে"
+    }
+
+    fun summarizeWhatsAppGroups() {
+        processUserMessage("হোয়াটসঅ্যাপ গ্রুপের মেসেজ সামারি দাও", fromVoice = false)
     }
 
     fun selectPersona(persona: PersonaId) {
@@ -416,15 +473,41 @@ class OmniViewModel(application: Application) : AndroidViewModel(application) {
                 VoiceStateBus.update { it.copy(lastHeardText = text, state = LiveVoiceState.THINKING) }
 
                 // 1. Check instant background OS commands first
-                val osCmd = OsCommandDispatcher.tryDispatch(getApplication(), text)
+                val osCmd = OsCommandDispatcher.tryDispatch(
+                    context = getApplication(),
+                    utterance = text,
+                    safTreeUri = currentSettings.safTreeUri
+                )
                 if (osCmd.handled) {
                     if (osCmd.newTheme != null) {
                         prefs.update { it.copy(themePreset = osCmd.newTheme, customAccentHex = "") }
                     }
+                    osCmd.waAutoReplyToggle?.let { enabled ->
+                        prefs.update { it.copy(waAutoReplyEnabled = enabled) }
+                    }
+                    osCmd.reminderToSave?.let { rem ->
+                        repository.addReminderTask(rem.title, rem.triggerAtMs, rem.isAlarm)
+                    }
                     if (replyGeneration.get() != myGen) return@launch
-                    repository.addMessage("ai", persona.key, _liveMood.value, osCmd.confirmationSpeech, fromVoice)
-                    VoiceStateBus.update { it.copy(lastAiReply = osCmd.confirmationSpeech) }
-                    speakReply(osCmd.confirmationSpeech, currentSettings, resume = voiceTelemetry.value.isMasterSwitchOn)
+
+                    // If WhatsApp group digest exists, optionally summarize with active AI provider
+                    var finalReply = osCmd.confirmationSpeech
+                    if (!osCmd.waSummaryPrompt.isNullOrBlank() && currentSettings.provider != com.example.data.AiProvider.DEMO) {
+                        _isThinking.value = true
+                        val aiSummary = aiRouter.generateReply(
+                            userMessage = osCmd.waSummaryPrompt,
+                            settings = currentSettings,
+                            memorySummary = "",
+                            extraBuckets = emptyList(),
+                            recentContext = emptyList()
+                        )
+                        if (replyGeneration.get() != myGen) return@launch
+                        if (aiSummary.text.isNotBlank()) finalReply = aiSummary.text
+                    }
+
+                    repository.addMessage("ai", persona.key, _liveMood.value, finalReply, fromVoice)
+                    VoiceStateBus.update { it.copy(lastAiReply = finalReply) }
+                    speakReply(finalReply, currentSettings, resume = voiceTelemetry.value.isMasterSwitchOn)
                     return@launch
                 }
 

@@ -10,6 +10,8 @@ import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 
 @Entity(tableName = "chat_messages")
@@ -68,6 +70,16 @@ data class EmotionBucketEntity(
     val targetMood: String,
     val responseText: String,
     val followUpText: String
+)
+
+@Entity(tableName = "reminders_tasks")
+data class ReminderTaskEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val title: String,
+    val triggerAtMs: Long,
+    val isAlarm: Boolean = false,
+    val isDone: Boolean = false,
+    val createdAt: Long = System.currentTimeMillis()
 )
 
 @Dao
@@ -151,6 +163,21 @@ interface EmotionDao {
     suspend fun count(): Int
 }
 
+@Dao
+interface ReminderTaskDao {
+    @Query("SELECT * FROM reminders_tasks ORDER BY isDone ASC, triggerAtMs ASC")
+    fun observeAll(): Flow<List<ReminderTaskEntity>>
+
+    @Insert
+    suspend fun insert(item: ReminderTaskEntity): Long
+
+    @Query("UPDATE reminders_tasks SET isDone = :done WHERE id = :id")
+    suspend fun setDone(id: Long, done: Boolean)
+
+    @Query("DELETE FROM reminders_tasks WHERE id = :id")
+    suspend fun deleteById(id: Long)
+}
+
 @Database(
     entities = [
         ChatMessageEntity::class,
@@ -158,9 +185,10 @@ interface EmotionDao {
         GeneratedFileEntity::class,
         EvolutionPatchEntity::class,
         SkillEntity::class,
-        EmotionBucketEntity::class
+        EmotionBucketEntity::class,
+        ReminderTaskEntity::class
     ],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 abstract class OmniDatabase : RoomDatabase() {
@@ -170,10 +198,28 @@ abstract class OmniDatabase : RoomDatabase() {
     abstract fun evolveDao(): EvolveDao
     abstract fun skillDao(): SkillDao
     abstract fun emotionDao(): EmotionDao
+    abstract fun reminderTaskDao(): ReminderTaskDao
 
     companion object {
         @Volatile
         private var INSTANCE: OmniDatabase? = null
+
+        private val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `reminders_tasks` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `title` TEXT NOT NULL,
+                        `triggerAtMs` INTEGER NOT NULL,
+                        `isAlarm` INTEGER NOT NULL,
+                        `isDone` INTEGER NOT NULL,
+                        `createdAt` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
 
         fun getInstance(context: Context): OmniDatabase =
             INSTANCE ?: synchronized(this) {
@@ -181,7 +227,11 @@ abstract class OmniDatabase : RoomDatabase() {
                     context.applicationContext,
                     OmniDatabase::class.java,
                     "omnipersona_local.db"
-                ).fallbackToDestructiveMigration(dropAllTables = true).build().also { INSTANCE = it }
+                )
+                    .addMigrations(MIGRATION_1_2)
+                    .fallbackToDestructiveMigration(dropAllTables = true)
+                    .build()
+                    .also { INSTANCE = it }
             }
     }
 }

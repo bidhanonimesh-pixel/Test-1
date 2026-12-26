@@ -22,4 +22,7 @@
     <string name="nav_chat">Chat</string>
     <string name="nav_tasks">Tasks</string>
     <string name="nav_evolve">Evolve</string>
+    <string name="notification_listener_label">OmniPersona AI WhatsApp &amp; Notification Reader</string>
+    <string name="reminder_channel_name">Reminders &amp; Tasks</string>
+    <string name="reminder_channel_description">Alerts for voice-scheduled reminders, alarms, and daily tasks.</string>
 </resources>

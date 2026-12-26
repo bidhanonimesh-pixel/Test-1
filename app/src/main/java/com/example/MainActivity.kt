@@ -105,6 +105,8 @@ private fun OmniPersonaApp(viewModel: OmniViewModel) {
     val memories by viewModel.memories.collectAsStateWithLifecycle()
     val files by viewModel.files.collectAsStateWithLifecycle()
     val phoneFiles by viewModel.phoneFiles.collectAsStateWithLifecycle()
+    val remindersTasks by viewModel.remindersTasks.collectAsStateWithLifecycle()
+    val waMessages by viewModel.waMessages.collectAsStateWithLifecycle()
     val evolveHistory by viewModel.evolveHistory.collectAsStateWithLifecycle()
     val skills by viewModel.skills.collectAsStateWithLifecycle()
     val osLogs by viewModel.osLogs.collectAsStateWithLifecycle()
@@ -288,6 +290,9 @@ private fun OmniPersonaApp(viewModel: OmniViewModel) {
             )
         )
     }
+    val openNotificationListener = {
+        safeOpenSettings(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+    }
 
     // Back handler returns to Home from secondary tabs
     if (currentTab != AppTab.HOME) {
@@ -426,6 +431,19 @@ private fun OmniPersonaApp(viewModel: OmniViewModel) {
                     AppTab.TASKS -> TasksSkillsScreen(
                         agentSteps = agentSteps,
                         skills = skills,
+                        remindersTasks = remindersTasks,
+                        waMessages = waMessages,
+                        waAutoReplyEnabled = settings.waAutoReplyEnabled,
+                        waGroupAutoReply = settings.waGroupAutoReply,
+                        hasNotificationAccess = permissionsSnapshot.notificationAccess,
+                        onAddReminder = { title, isAlarm -> viewModel.addReminderTask(title, isAlarm) },
+                        onToggleReminderDone = { id, done -> viewModel.toggleReminderDone(id, done) },
+                        onDeleteReminder = { viewModel.deleteReminderTask(it) },
+                        onSetWaAutoReply = { viewModel.setWaAutoReply(it) },
+                        onSetWaGroupAutoReply = { viewModel.setWaGroupAutoReply(it) },
+                        onSummarizeWaGroups = { viewModel.summarizeWhatsAppGroups() },
+                        onClearWaMessages = { viewModel.clearWaMessages() },
+                        onOpenNotificationAccess = openNotificationListener,
                         onRunGoal = { viewModel.runMultiAgentGoal(it) },
                         onToggleSkill = { id, en -> viewModel.toggleSkill(id, en) },
                         onAddSkill = { name, desc, cat -> viewModel.addCustomSkill(name, desc, cat) },
@@ -469,7 +487,8 @@ private fun OmniPersonaApp(viewModel: OmniViewModel) {
                 onOpenKeyboard = openKeyboard,
                 onOpenWriteSettings = openWriteSettings,
                 onOpenBatterySettings = openBatterySettings,
-                onPickPhoneFolder = { safFolderPickerLauncher.launch(null) }
+                onPickPhoneFolder = { safFolderPickerLauncher.launch(null) },
+                onOpenNotificationListener = openNotificationListener
             )
         }
 

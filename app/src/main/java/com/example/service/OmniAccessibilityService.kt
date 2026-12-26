@@ -470,31 +470,75 @@ class OmniAccessibilityService : AccessibilityService() {
         var instance: OmniAccessibilityService? = null
             private set
 
+        fun startActivitySafely(context: Context, intent: Intent): Boolean {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            val a11y = instance
+            if (a11y != null) {
+                try {
+                    a11y.startActivity(intent)
+                    return true
+                } catch (_: Exception) {
+                }
+            }
+            return try {
+                context.startActivity(intent)
+                true
+            } catch (e: Exception) {
+                VoiceStateBus.appendLog("Activity launch failed: ${e.message}")
+                false
+            }
+        }
+
         fun launchAppByName(context: Context, query: String): Boolean {
             val pm = context.packageManager
             val lower = query.lowercase()
             val knownAliases = listOf(
-                listOf("youtube", "ইউটিউব", "yt") to "com.google.android.youtube",
-                listOf("facebook", "ফেসবুক", "fb") to "com.facebook.katana",
-                listOf("whatsapp", "হোয়াটসঅ্যাপ", "হোয়াটসঅ্যাপ") to "com.whatsapp",
-                listOf("instagram", "ইনস্টাগ্রাম", "insta") to "com.instagram.android",
-                listOf("messenger", "মেসেঞ্জার") to "com.facebook.orca",
-                listOf("chrome", "ক্রোম", "browser", "ব্রাউজার") to "com.android.chrome",
-                listOf("telegram", "টেলিগ্রাম") to "org.telegram.messenger",
-                listOf("settings", "সেটিংস", "সেটিং") to "com.android.settings",
-                listOf("spotify", "স্পটিফাই") to "com.spotify.music",
-                listOf("camera", "ক্যামেরা") to "com.android.camera2",
-                listOf("files", "ফাইল", "ফাইলস") to "com.google.android.apps.nbu.files",
-                listOf("calculator", "ক্যালকুলেটর") to "com.google.android.calculator"
+                Triple(listOf("youtube music", "ইউটিউব মিউজিক"), "com.google.android.apps.youtube.music", "https://music.youtube.com"),
+                Triple(listOf("youtube", "ইউটিউব", "yt", "ইয়ুটিউব"), "com.google.android.youtube", "https://www.youtube.com"),
+                Triple(listOf("whatsapp business", "হোয়াটসঅ্যাপ বিজনেস"), "com.whatsapp.w4b", "https://api.whatsapp.com"),
+                Triple(listOf("whatsapp", "হোয়াটসঅ্যাপ", "হোয়াটসঅ্যাপ", "ওয়াটসঅ্যাপ", "ওয়াটসঅ্যাপ"), "com.whatsapp", "https://api.whatsapp.com"),
+                Triple(listOf("facebook", "ফেসবুক", "fb"), "com.facebook.katana", "https://www.facebook.com"),
+                Triple(listOf("instagram", "ইনস্টাগ্রাম", "insta"), "com.instagram.android", "https://www.instagram.com"),
+                Triple(listOf("messenger", "মেসেঞ্জার"), "com.facebook.orca", "https://www.messenger.com"),
+                Triple(listOf("chrome", "ক্রোম", "browser", "ব্রাউজার"), "com.android.chrome", "https://www.google.com"),
+                Triple(listOf("telegram", "টেলিগ্রাম"), "org.telegram.messenger", "https://web.telegram.org"),
+                Triple(listOf("gmail", "জিমেইল", "ইমেইল", "email"), "com.google.android.gm", null),
+                Triple(listOf("settings", "সেটিংস", "সেটিং"), "com.android.settings", null),
+                Triple(listOf("clock", "ঘড়ি", "অ্যালার্ম", "এলার্ম"), "com.google.android.deskclock", null),
+                Triple(listOf("calendar", "ক্যালেন্ডার"), "com.google.android.calendar", null),
+                Triple(listOf("spotify", "স্পটিফাই"), "com.spotify.music", "https://open.spotify.com"),
+                Triple(listOf("camera", "ক্যামেরা"), "com.android.camera2", null),
+                Triple(listOf("files", "ফাইল ম্যানেজার", "ফাইলস"), "com.google.android.apps.nbu.files", null),
+                Triple(listOf("calculator", "ক্যালকুলেটর"), "com.google.android.calculator", null)
             )
-            val aliasPkg = knownAliases.firstOrNull { (keys, _) ->
-                keys.any { lower.contains(it) }
-            }?.second
 
-            if (aliasPkg != null) {
-                val launch = pm.getLaunchIntentForPackage(aliasPkg)
-                if (launch != null) {
-                    return startLaunchIntent(context, launch, aliasPkg)
+            val aliasMatch = knownAliases.firstOrNull { (keys, _, _) ->
+                keys.any { lower.contains(it) }
+            }
+
+            if (aliasMatch != null) {
+                val (_, pkg, fallbackUrl) = aliasMatch
+                val launch = try { pm.getLaunchIntentForPackage(pkg) } catch (_: Exception) { null }
+                if (launch != null && startLaunchIntent(context, launch, pkg)) {
+                    return true
+                }
+                if (pkg == "com.whatsapp") {
+                    val waBiz = try { pm.getLaunchIntentForPackage("com.whatsapp.w4b") } catch (_: Exception) { null }
+                    if (waBiz != null && startLaunchIntent(context, waBiz, "com.whatsapp.w4b")) return true
+                }
+                if (pkg == "com.android.settings") {
+                    val sIntent = Intent(android.provider.Settings.ACTION_SETTINGS)
+                    if (startActivitySafely(context, sIntent)) {
+                        VoiceStateBus.appendLog("Opened System Settings")
+                        return true
+                    }
+                }
+                if (fallbackUrl != null) {
+                    val webIntent = Intent(Intent.ACTION_VIEW, android.net.Uri.parse(fallbackUrl))
+                    if (startActivitySafely(context, webIntent)) {
+                        VoiceStateBus.appendLog("Opened web fallback: $fallbackUrl")
+                        return true
+                    }
                 }
             }
 
@@ -521,15 +565,11 @@ class OmniAccessibilityService : AccessibilityService() {
         }
 
         private fun startLaunchIntent(context: Context, intent: Intent, pkg: String): Boolean {
-            return try {
-                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                context.startActivity(intent)
+            val ok = startActivitySafely(context, intent)
+            if (ok) {
                 VoiceStateBus.appendLog("Launched app: $pkg")
-                true
-            } catch (e: Exception) {
-                VoiceStateBus.appendLog("Failed to launch $pkg: ${e.message}")
-                false
             }
+            return ok
         }
     }
 }

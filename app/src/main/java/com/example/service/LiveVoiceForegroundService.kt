@@ -34,14 +34,16 @@ import java.util.Locale
 import java.util.UUID
 
 /**
- * Full-Duplex Always-Listening Hands-Free Voice Service with instant User-Priority Barge-In.
+ * Stable Full-Duplex Always-Listening Hands-Free Voice Service.
  *
- * The microphone stays continuously open across LISTENING, THINKING, AND SPEAKING states.
- * When the user speaks genuinely new words while the AI is thinking or speaking:
- *  - Speaker output (Android TTS & ElevenLabs MediaPlayer) cuts off immediately.
- *  - In-flight AI reply generation is cancelled immediately.
- *  - Echo-text filtering prevents the AI from accidentally interrupting itself from speaker echo.
- *  - The user's new utterance is finalized and answered right away.
+ * Key stability fixes to eliminate rapid ON/OFF microphone flapping:
+ *  - Reuses a SINGLE SpeechRecognizer instance across listening cycles instead of
+ *    destroying and recreating it on every quiet timeout or utterance.
+ *  - Enforces a minimum restart gap (950ms) and progressive backoff on empty/error cycles,
+ *    preventing rapid 10ms–1s start/stop beep loops.
+ *  - Never double-finalizes in onEndOfSpeech() while onResults() is pending.
+ *  - Uses generous Bengali-friendly speech silence windows so speech isn't cut off mid-sentence.
+ *  - Keeps instant user-priority Barge-In whenever genuine non-echo words arrive during speech.
  */
 class LiveVoiceForegroundService : Service(), TextToSpeech.OnInitListener {
 
@@ -52,6 +54,7 @@ class LiveVoiceForegroundService : Service(), TextToSpeech.OnInitListener {
     private var wakeLock: PowerManager.WakeLock? = null
     private var timerJob: Job? = null
     private var silenceJob: Job? = null
+    private var endOfSpeechFallbackJob: Job? = null
     private var restartJob: Job? = null
 
     private var latestPartial = ""
@@ -60,6 +63,14 @@ class LiveVoiceForegroundService : Service(), TextToSpeech.OnInitListener {
     private var currentSpokenRaw: String = ""
     private var lastSpeechEndTimeMs: Long = 0L
     private var didBargeInThisTurn = false
+
+    // Stability state guards
+    private var isListeningActive = false
+    private var isRestartScheduled = false
+    private var lastStartAttemptMs = 0L
+    private var consecutiveIdleErrors = 0
+    private var lastFinalizedText = ""
+    private var lastFinalizedAtMs = 0L
 
     override fun onCreate() {
         super.onCreate()
@@ -112,11 +123,11 @@ class LiveVoiceForegroundService : Service(), TextToSpeech.OnInitListener {
                 VoiceStateBus.update { it.copy(isMuted = muted, isMicAlwaysOpen = !muted && it.isMasterSwitchOn) }
                 updateNotification()
                 if (muted) {
-                    restartJob?.cancel()
-                    silenceJob?.cancel()
-                    stopRecognizerOnly()
+                    cancelAllRecognizerJobs()
+                    destroyRecognizer()
                 } else {
-                    scheduleRestartListening(160L)
+                    consecutiveIdleErrors = 0
+                    scheduleRestartListening(400L, forceRecreate = false)
                 }
                 return START_STICKY
             }
@@ -141,15 +152,14 @@ class LiveVoiceForegroundService : Service(), TextToSpeech.OnInitListener {
                         speakWithNativeTts(event.text)
                     }
                     is VoiceEvent.StopSpeakingBargeIn -> {
-                        // Cut off speaker output ONLY — keep the open microphone untouched!
                         stopNativeTtsOnly()
                         val telemetry = VoiceStateBus.telemetry.value
                         if (telemetry.isMasterSwitchOn && !telemetry.isMuted) {
                             if (telemetry.state == LiveVoiceState.SPEAKING) {
                                 VoiceStateBus.update { it.copy(state = LiveVoiceState.LISTENING) }
                             }
-                            if (speechRecognizer == null) {
-                                scheduleRestartListening(150L)
+                            if (!isListeningActive && !isRestartScheduled) {
+                                scheduleRestartListening(700L, forceRecreate = false)
                             }
                         }
                     }
@@ -189,9 +199,13 @@ class LiveVoiceForegroundService : Service(), TextToSpeech.OnInitListener {
     }
 
     private fun startMasterVoice() {
+        if (VoiceStateBus.telemetry.value.isMasterSwitchOn && isListeningActive) {
+            return
+        }
         acquireWakeLock()
         didBargeInThisTurn = false
         latestPartial = ""
+        consecutiveIdleErrors = 0
         VoiceStateBus.update {
             it.copy(
                 isMasterSwitchOn = true,
@@ -203,15 +217,14 @@ class LiveVoiceForegroundService : Service(), TextToSpeech.OnInitListener {
         }
         startSessionTimer()
         updateNotification()
-        scheduleRestartListening(120L)
-        VoiceStateBus.appendLog("Full-Duplex Live Voice ON (Barge-in ready)")
+        scheduleRestartListening(200L, forceRecreate = true)
+        VoiceStateBus.appendLog("Stable Full-Duplex Voice ON")
     }
 
     private fun stopMasterVoice() {
-        restartJob?.cancel()
-        silenceJob?.cancel()
+        cancelAllRecognizerJobs()
         timerJob?.cancel()
-        stopRecognizerOnly()
+        destroyRecognizer()
         stopNativeTtsOnly()
         releaseWakeLock()
         VoiceStateBus.update {
@@ -227,6 +240,16 @@ class LiveVoiceForegroundService : Service(), TextToSpeech.OnInitListener {
         VoiceStateBus.appendLog("Live Voice OFF")
     }
 
+    private fun cancelAllRecognizerJobs() {
+        restartJob?.cancel()
+        restartJob = null
+        isRestartScheduled = false
+        silenceJob?.cancel()
+        silenceJob = null
+        endOfSpeechFallbackJob?.cancel()
+        endOfSpeechFallbackJob = null
+    }
+
     private fun startSessionTimer() {
         timerJob?.cancel()
         timerJob = scope.launch {
@@ -237,21 +260,48 @@ class LiveVoiceForegroundService : Service(), TextToSpeech.OnInitListener {
         }
     }
 
-    private fun scheduleRestartListening(delayMs: Long) {
+    private fun scheduleRestartListening(requestedDelayMs: Long, forceRecreate: Boolean) {
         val telemetry = VoiceStateBus.telemetry.value
         if (!telemetry.isMasterSwitchOn || telemetry.isMuted) {
             return
         }
+        if (isListeningActive && !forceRecreate) {
+            return
+        }
+        val elapsedSinceStart = System.currentTimeMillis() - lastStartAttemptMs
+        val enforcedMinGap = if (lastStartAttemptMs == 0L) 0L else (MIN_RESTART_GAP_MS - elapsedSinceStart).coerceAtLeast(0L)
+        val safeDelay = maxOf(requestedDelayMs, enforcedMinGap)
+
         restartJob?.cancel()
+        isRestartScheduled = true
         restartJob = scope.launch {
-            delay(delayMs)
-            startListening()
+            delay(safeDelay)
+            isRestartScheduled = false
+            startListening(forceRecreate)
         }
     }
 
-    private fun startListening() {
+    private fun ensureRecognizer(forceRecreate: Boolean): SpeechRecognizer? {
+        if (forceRecreate) {
+            destroyRecognizer()
+        }
+        if (speechRecognizer == null) {
+            speechRecognizer = try {
+                SpeechRecognizer.createSpeechRecognizer(this).apply {
+                    setRecognitionListener(createRecognitionListener())
+                }
+            } catch (e: Exception) {
+                VoiceStateBus.appendLog("SpeechRecognizer create error: ${e.message}")
+                null
+            }
+        }
+        return speechRecognizer
+    }
+
+    private fun startListening(forceRecreate: Boolean) {
         val telemetry = VoiceStateBus.telemetry.value
         if (!telemetry.isMasterSwitchOn || telemetry.isMuted) return
+
         val hasMic = ContextCompat.checkSelfPermission(
             this,
             Manifest.permission.RECORD_AUDIO
@@ -266,51 +316,56 @@ class LiveVoiceForegroundService : Service(), TextToSpeech.OnInitListener {
             VoiceStateBus.update { it.copy(isMicAlwaysOpen = false) }
             return
         }
+        if (isListeningActive && !forceRecreate) return
+
+        val recognizer = ensureRecognizer(forceRecreate) ?: run {
+            scheduleRestartListening(2000L, forceRecreate = true)
+            return
+        }
 
         try {
-            stopRecognizerOnly()
-            speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
-                setRecognitionListener(createRecognitionListener())
-            }
             val lang = telemetry.languageCode.ifBlank { "bn-BD" }
             val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE, lang)
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, lang)
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, telemetry.silenceThresholdMs)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, telemetry.silenceThresholdMs)
+                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 15_000L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 4_000L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 3_000L)
             }
-            // Keep THINKING / SPEAKING status visible while the mic stays open in full-duplex mode.
+            lastStartAttemptMs = System.currentTimeMillis()
+            isListeningActive = true
+
+            // Keep state steady (no flapping between OFF/RESUME/LISTENING)
             VoiceStateBus.update { current ->
                 val nextState = when (current.state) {
                     LiveVoiceState.OFF, LiveVoiceState.RESUME -> LiveVoiceState.LISTENING
                     else -> current.state
                 }
-                current.copy(
-                    state = nextState,
-                    isMicAlwaysOpen = true,
-                    partialTranscript = if (nextState == LiveVoiceState.LISTENING) current.partialTranscript else ""
-                )
+                current.copy(state = nextState, isMicAlwaysOpen = true)
             }
-            speechRecognizer?.startListening(intent)
+            recognizer.startListening(intent)
         } catch (e: Exception) {
-            VoiceStateBus.appendLog("Watchdog restart after error: ${e.message}")
-            scheduleRestartListening(450L)
+            isListeningActive = false
+            VoiceStateBus.appendLog("Mic restart after error: ${e.message}")
+            scheduleRestartListening(1600L, forceRecreate = true)
         }
     }
 
     private fun createRecognitionListener() = object : RecognitionListener {
         override fun onReadyForSpeech(params: Bundle?) {
+            isListeningActive = true
             latestPartial = ""
             didBargeInThisTurn = false
             VoiceStateBus.update { it.copy(isMicAlwaysOpen = true) }
         }
 
         override fun onBeginningOfSpeech() {
+            consecutiveIdleErrors = 0
             if (VoiceStateBus.telemetry.value.state == LiveVoiceState.LISTENING) {
-                VoiceStateBus.update { it.copy(amplitude = 0.58f) }
+                VoiceStateBus.update { it.copy(amplitude = 0.56f) }
             }
         }
 
@@ -324,13 +379,27 @@ class LiveVoiceForegroundService : Service(), TextToSpeech.OnInitListener {
         override fun onBufferReceived(buffer: ByteArray?) = Unit
 
         override fun onEndOfSpeech() {
-            if (latestPartial.isNotBlank() && !isLikelySelfEcho(latestPartial)) {
-                finalizeUtterance(latestPartial)
+            // Do NOT destroy/restart or finalize prematurely! Wait for onResults().
+            // Only fall back to latestPartial if onResults() never arrives within 1800ms.
+            endOfSpeechFallbackJob?.cancel()
+            val candidate = latestPartial.trim()
+            if (candidate.isNotBlank()) {
+                endOfSpeechFallbackJob = scope.launch {
+                    delay(1800L)
+                    if (latestPartial.isNotBlank() && !isLikelySelfEcho(latestPartial)) {
+                        isListeningActive = false
+                        finalizeUtterance(latestPartial)
+                        scheduleRestartListening(900L, forceRecreate = false)
+                    }
+                }
             }
         }
 
         override fun onError(error: Int) {
+            isListeningActive = false
             silenceJob?.cancel()
+            endOfSpeechFallbackJob?.cancel()
+
             val telemetry = VoiceStateBus.telemetry.value
             if (!telemetry.isMasterSwitchOn || telemetry.isMuted) return
 
@@ -340,40 +409,69 @@ class LiveVoiceForegroundService : Service(), TextToSpeech.OnInitListener {
                 return
             }
 
-            // Anti-stop full-duplex watchdog: ALWAYS restart listening across LISTENING, THINKING, AND SPEAKING.
-            val backoffMs = when (error) {
-                SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> 650L
-                SpeechRecognizer.ERROR_AUDIO -> 420L
-                SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> 500L
-                else -> 200L
+            // If we already captured a valid partial phrase before timeout/no-match, use it!
+            if ((error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) &&
+                latestPartial.isNotBlank() && !isLikelySelfEcho(latestPartial)
+            ) {
+                val captured = latestPartial
+                finalizeUtterance(captured)
+                scheduleRestartListening(850L, forceRecreate = false)
+                return
             }
-            scheduleRestartListening(backoffMs)
+
+            val needRecreate = error == SpeechRecognizer.ERROR_CLIENT ||
+                error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY ||
+                error == SpeechRecognizer.ERROR_AUDIO ||
+                error == SpeechRecognizer.ERROR_SERVER
+
+            consecutiveIdleErrors = (consecutiveIdleErrors + 1).coerceAtMost(5)
+            val backoffMs = when (error) {
+                SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> 1800L
+                SpeechRecognizer.ERROR_AUDIO -> 1600L
+                SpeechRecognizer.ERROR_CLIENT -> 1500L
+                SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> 1800L
+                SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
+                    when {
+                        consecutiveIdleErrors <= 2 -> 1000L
+                        consecutiveIdleErrors <= 4 -> 1700L
+                        else -> 2500L
+                    }
+                }
+                else -> 1200L
+            }
+            scheduleRestartListening(backoffMs, forceRecreate = needRecreate)
         }
 
         override fun onResults(results: Bundle?) {
+            isListeningActive = false
             silenceJob?.cancel()
-            val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                ?.firstOrNull()
+            endOfSpeechFallbackJob?.cancel()
+
+            val candidates = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
+            val text = candidates.firstOrNull { it.isNotBlank() }
                 .orEmpty()
                 .ifBlank { latestPartial }
                 .trim()
 
             if (text.isBlank()) {
-                scheduleRestartListening(180L)
+                consecutiveIdleErrors = (consecutiveIdleErrors + 1).coerceAtMost(5)
+                scheduleRestartListening(1000L, forceRecreate = false)
                 return
             }
 
             if (isLikelySelfEcho(text)) {
                 latestPartial = ""
-                scheduleRestartListening(180L)
+                scheduleRestartListening(900L, forceRecreate = false)
                 return
             }
 
+            consecutiveIdleErrors = 0
             val st = VoiceStateBus.telemetry.value.state
             if (st == LiveVoiceState.SPEAKING || st == LiveVoiceState.THINKING) {
                 triggerInstantBargeIn(text)
             }
             finalizeUtterance(text)
+            scheduleRestartListening(900L, forceRecreate = false)
         }
 
         override fun onPartialResults(partialResults: Bundle?) {
@@ -382,11 +480,9 @@ class LiveVoiceForegroundService : Service(), TextToSpeech.OnInitListener {
                 .orEmpty()
                 .trim()
             if (partial.isBlank()) return
+            if (isLikelySelfEcho(partial)) return
 
-            if (isLikelySelfEcho(partial)) {
-                return
-            }
-
+            consecutiveIdleErrors = 0
             val st = VoiceStateBus.telemetry.value.state
             if ((st == LiveVoiceState.SPEAKING || st == LiveVoiceState.THINKING) && !didBargeInThisTurn) {
                 triggerInstantBargeIn(partial)
@@ -400,10 +496,6 @@ class LiveVoiceForegroundService : Service(), TextToSpeech.OnInitListener {
         override fun onEvent(eventType: Int, params: Bundle?) = Unit
     }
 
-    /**
-     * Immediately cuts off AI speech & cancels the previous in-flight AI reply
-     * so the user's new voice input always takes top priority.
-     */
     private fun triggerInstantBargeIn(previewText: String) {
         didBargeInThisTurn = true
         stopNativeTtsOnly()
@@ -420,14 +512,10 @@ class LiveVoiceForegroundService : Service(), TextToSpeech.OnInitListener {
         VoiceStateBus.appendLog("Barge-in: user interrupted -> listening live")
     }
 
-    /**
-     * Filters out acoustic speaker echo while the AI is speaking (or within 650ms echo tail),
-     * while always letting explicit interrupt words ("থামো", "শোনো", "stop", "hey") through.
-     */
     private fun isLikelySelfEcho(heardRaw: String): Boolean {
         val telemetry = VoiceStateBus.telemetry.value
         val activeSpeaking = telemetry.state == LiveVoiceState.SPEAKING
-        val recentlyStopped = (System.currentTimeMillis() - maxOf(lastSpeechEndTimeMs, telemetry.lastSpeechStoppedAtMs)) < 650L
+        val recentlyStopped = (System.currentTimeMillis() - maxOf(lastSpeechEndTimeMs, telemetry.lastSpeechStoppedAtMs)) < 750L
         if (!activeSpeaking && !recentlyStopped) return false
 
         val spokenSource = currentSpokenRaw.ifBlank { telemetry.currentSpokenText }
@@ -436,7 +524,6 @@ class LiveVoiceForegroundService : Service(), TextToSpeech.OnInitListener {
         val heardNorm = normalizeForEcho(heardRaw)
         if (heardNorm.isBlank()) return true
 
-        // Always prioritize explicit user barge-in / attention phrases.
         val interruptKeywords = listOf(
             "থামো", "থাম", "শোনো", "শুনো", "দাঁড়াও", "দাড়াও", "চুপ", "হেই", "ওই", "আরেকটা", "আচ্ছা থামো",
             "stop", "wait", "hey", "listen", "hold on", "quiet", "excuse me", "cancel"
@@ -456,7 +543,7 @@ class LiveVoiceForegroundService : Service(), TextToSpeech.OnInitListener {
         val spokenSet = spokenNorm.split(" ").filter { it.length >= 2 }.toSet()
         val overlapCount = heardTokens.count { it in spokenSet }
         val overlapRatio = overlapCount.toFloat() / heardTokens.size.toFloat()
-        return overlapRatio >= 0.70f && heardTokens.size <= 7
+        return overlapRatio >= 0.65f && heardTokens.size <= 8
     }
 
     private fun normalizeForEcho(text: String): String = text
@@ -467,27 +554,38 @@ class LiveVoiceForegroundService : Service(), TextToSpeech.OnInitListener {
 
     private fun resetSilenceFinalizer() {
         silenceJob?.cancel()
-        val threshold = VoiceStateBus.telemetry.value.silenceThresholdMs.coerceIn(900L, 3000L)
+        val threshold = VoiceStateBus.telemetry.value.silenceThresholdMs.coerceIn(1300L, 3200L)
         silenceJob = scope.launch {
             delay(threshold)
             val candidate = latestPartial.trim()
             if (candidate.isNotBlank() && !isLikelySelfEcho(candidate)) {
+                isListeningActive = false
+                try {
+                    speechRecognizer?.stopListening()
+                } catch (_: Exception) {
+                }
                 finalizeUtterance(candidate)
+                scheduleRestartListening(950L, forceRecreate = false)
             }
         }
     }
 
     private fun finalizeUtterance(rawText: String) {
         silenceJob?.cancel()
+        endOfSpeechFallbackJob?.cancel()
         val cleaned = rawText.trim()
         latestPartial = ""
         didBargeInThisTurn = false
-        if (cleaned.isEmpty()) {
-            scheduleRestartListening(180L)
+        if (cleaned.isEmpty()) return
+
+        // Deduplicate rapid double-callbacks within 1.5s
+        val now = System.currentTimeMillis()
+        if (cleaned.equals(lastFinalizedText, ignoreCase = true) && (now - lastFinalizedAtMs) < 1500L) {
             return
         }
+        lastFinalizedText = cleaned
+        lastFinalizedAtMs = now
 
-        // Stop any previous AI speech immediately because the user's new utterance has priority.
         stopNativeTtsOnly()
         VoiceStateBus.emit(VoiceEvent.StopSpeakingBargeIn)
 
@@ -500,9 +598,6 @@ class LiveVoiceForegroundService : Service(), TextToSpeech.OnInitListener {
             )
         }
         VoiceStateBus.emit(VoiceEvent.FinalUtterance(cleaned, fromVoice = true))
-
-        // FULL-DUPLEX: Immediately re-open the mic right away even while AI is thinking/speaking!
-        scheduleRestartListening(180L)
     }
 
     private fun speakWithNativeTts(text: String) {
@@ -531,9 +626,8 @@ class LiveVoiceForegroundService : Service(), TextToSpeech.OnInitListener {
             VoiceStateBus.markSpeechStarted(clean)
             tts?.speak(clean, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
 
-            // Ensure ears remain open during AI playback!
-            if (speechRecognizer == null) {
-                scheduleRestartListening(200L)
+            if (!isListeningActive && !isRestartScheduled) {
+                scheduleRestartListening(900L, forceRecreate = false)
             }
         } catch (e: Exception) {
             VoiceStateBus.appendLog("TTS speak error: ${e.message}")
@@ -569,12 +663,13 @@ class LiveVoiceForegroundService : Service(), TextToSpeech.OnInitListener {
                 )
             }
         }
-        if (shouldResumeAfterSpeech && speechRecognizer == null && !current.isMuted) {
-            scheduleRestartListening(160L)
+        if (shouldResumeAfterSpeech && !isListeningActive && !isRestartScheduled && !current.isMuted) {
+            scheduleRestartListening(750L, forceRecreate = false)
         }
     }
 
-    private fun stopRecognizerOnly() {
+    private fun destroyRecognizer() {
+        isListeningActive = false
         try {
             speechRecognizer?.cancel()
             speechRecognizer?.destroy()
@@ -650,7 +745,7 @@ class LiveVoiceForegroundService : Service(), TextToSpeech.OnInitListener {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_omni)
             .setContentTitle(getString(R.string.voice_notification_title))
-            .setContentText(if (isMuted) "Muted. Tap Resume to continue." else "Full-Duplex Listening ON • Speak anytime")
+            .setContentText(if (isMuted) "Muted. Tap Resume to continue." else "Stable Continuous Voice ON • Speak anytime")
             .setOngoing(true)
             .setContentIntent(openIntent)
             .addAction(0, if (isMuted) getString(R.string.voice_action_resume) else getString(R.string.voice_action_mute), muteIntent)
@@ -673,5 +768,6 @@ class LiveVoiceForegroundService : Service(), TextToSpeech.OnInitListener {
         const val ACTION_START = "com.example.action.VOICE_START"
         const val ACTION_STOP = "com.example.action.VOICE_STOP"
         const val ACTION_TOGGLE_MUTE = "com.example.action.VOICE_MUTE"
+        private const val MIN_RESTART_GAP_MS = 950L
     }
 }

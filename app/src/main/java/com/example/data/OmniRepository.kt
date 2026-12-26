@@ -9,18 +9,24 @@ class OmniRepository(private val db: OmniDatabase) {
     val evolveHistory: Flow<List<EvolutionPatchEntity>> = db.evolveDao().observeHistory()
     val skills: Flow<List<SkillEntity>> = db.skillDao().observeSkills()
     val emotionBuckets: Flow<List<EmotionBucketEntity>> = db.emotionDao().observeBuckets()
+    val remindersTasks: Flow<List<ReminderTaskEntity>> = db.reminderTaskDao().observeAll()
 
     suspend fun seedDefaultsIfEmpty() {
+        val defaults = listOf(
+            SkillEntity("wa_msg", "WhatsApp Auto-Messenger & Reader", "মেসেজ পাঠানো, অটো-রিপ্লাই ও গ্রুপ মেসেজ সামারি করে।", "Messaging", true),
+            SkillEntity("screen_vision", "Screen Vision & Control", "রিয়েল-টাইম স্ক্রিন নোড পড়া, ট্যাপ, স্ক্রল ও কমেন্ট।", "Vision", true),
+            SkillEntity("alarm_task", "Alarm, Reminder & Tasks", "বাংলা/ইংরেজি ভয়েসে এলার্ম, টাইমার ও রিমাইন্ডার সেট করে।", "Productivity", true),
+            SkillEntity("apex_gen", "Salesforce Apex & File Builder", "ক্লিন কোড ও ফোনের আসল ফাইল তৈরি/এডিট করে।", "Coding", true),
+            SkillEntity("yt_comment", "YouTube Automation", "সার্চ, স্ক্রল, ভিডিও ওপেন, পজ/প্লে, ফরওয়ার্ড ও কমেন্ট।", "Automation", true),
+            SkillEntity("other_ai_bridge", "Other AI Bridge", "অনুমোদনসহ অন্য AI অ্যাপ খুলে উত্তর তুলনা করে।", "Bridge", true),
+            SkillEntity("web_plugin", "Web Plugin Connector", "FastAPI ব্যাকএন্ড ও কাস্টম ওয়েব টুল সিঙ্ক করে।", "Plugin", true)
+        )
         if (db.skillDao().count() == 0) {
-            val defaults = listOf(
-                SkillEntity("wa_msg", "WhatsApp Auto-Messenger", "Voice command দিয়ে WhatsApp মেসেজ ড্রাফট ও টাইপ করে।", "Messaging", true),
-                SkillEntity("screen_vision", "Screen Vision & OCR", "রিয়েল-টাইম স্ক্রিন নোড ও কন্টেক্সট বিশ্লেষণ।", "Vision", true),
-                SkillEntity("apex_gen", "Salesforce Apex Generator", "ক্লিন Apex ক্লাস ও ট্রিগার কোড তৈরি করে।", "Coding", true),
-                SkillEntity("yt_comment", "YouTube Commenter", "খোলা ভিডিওতে কমেন্ট লিখে ও স্ক্রল করে।", "Automation", false),
-                SkillEntity("other_ai_bridge", "Other AI Bridge", "অনুমোদনসহ অন্য AI অ্যাপ খুলে উত্তর তুলনা করে।", "Bridge", false),
-                SkillEntity("web_plugin", "Web Plugin Connector", "FastAPI ব্যাকএন্ড ও কাস্টম ওয়েব টুল সিঙ্ক করে।", "Plugin", true)
-            )
             defaults.forEach { db.skillDao().upsert(it) }
+        } else {
+            // Ensure built-in features requested by user are all enabled
+            defaults.forEach { db.skillDao().setEnabled(it.id, true) }
+            db.skillDao().upsert(defaults.first { it.id == "alarm_task" })
         }
         if (db.emotionDao().count() == 0) {
             val seedBuckets = PersonaCatalog.defaultEmotionBuckets.map {
@@ -95,4 +101,17 @@ class OmniRepository(private val db: OmniDatabase) {
     }
 
     suspend fun deleteSkill(id: String) = db.skillDao().deleteById(id)
+
+    suspend fun addReminderTask(title: String, triggerAtMs: Long, isAlarm: Boolean = false): Long =
+        db.reminderTaskDao().insert(
+            ReminderTaskEntity(
+                title = title.trim().ifBlank { "OmniPersona টাস্ক" },
+                triggerAtMs = triggerAtMs,
+                isAlarm = isAlarm
+            )
+        )
+
+    suspend fun setReminderDone(id: Long, done: Boolean) = db.reminderTaskDao().setDone(id, done)
+
+    suspend fun deleteReminder(id: Long) = db.reminderTaskDao().deleteById(id)
 }

@@ -49,6 +49,9 @@ class PreferencesStore(private val context: Context) {
         val MOUNTED_WIDGETS = stringPreferencesKey("mounted_widgets_json")
         val SAF_TREE_URI = stringPreferencesKey("saf_tree_uri")
         val SEEN_PERM_PROMPT = booleanPreferencesKey("has_seen_permissions_prompt")
+        val WA_AUTO_REPLY = booleanPreferencesKey("wa_auto_reply_enabled")
+        val WA_GROUP_AUTO_REPLY = booleanPreferencesKey("wa_group_auto_reply")
+        val WA_REPLY_TEMPLATE = stringPreferencesKey("wa_auto_reply_template")
     }
 
     private fun readSettings(p: Preferences): OmniSettings = OmniSettings(
@@ -81,7 +84,11 @@ class PreferencesStore(private val context: Context) {
         currentVersion = p[Keys.VERSION] ?: "v2.0.0",
         mountedWidgetsJson = p[Keys.MOUNTED_WIDGETS] ?: "[]",
         safTreeUri = p[Keys.SAF_TREE_URI] ?: "",
-        hasSeenPermissionsPrompt = p[Keys.SEEN_PERM_PROMPT] ?: false
+        hasSeenPermissionsPrompt = p[Keys.SEEN_PERM_PROMPT] ?: false,
+        waAutoReplyEnabled = p[Keys.WA_AUTO_REPLY] ?: true,
+        waGroupAutoReply = p[Keys.WA_GROUP_AUTO_REPLY] ?: false,
+        waAutoReplyTemplate = p[Keys.WA_REPLY_TEMPLATE]
+            ?: "হ্যালো {sender}, আমি এখন একটু ব্যস্ত। আমার অ্যাসিস্ট্যান্ট মেসেজটা দেখে নিয়েছে, শীঘ্রই রিপ্লাই দেবো!"
     )
 
     val settings: Flow<OmniSettings> = context.omniDataStore.data
@@ -127,6 +134,9 @@ class PreferencesStore(private val context: Context) {
             p[Keys.MOUNTED_WIDGETS] = next.mountedWidgetsJson
             p[Keys.SAF_TREE_URI] = next.safTreeUri
             p[Keys.SEEN_PERM_PROMPT] = next.hasSeenPermissionsPrompt
+            p[Keys.WA_AUTO_REPLY] = next.waAutoReplyEnabled
+            p[Keys.WA_GROUP_AUTO_REPLY] = next.waGroupAutoReply
+            p[Keys.WA_REPLY_TEMPLATE] = next.waAutoReplyTemplate
         }
     }
 }

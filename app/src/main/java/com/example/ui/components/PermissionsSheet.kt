@@ -66,7 +66,8 @@ fun PermissionsBottomSheet(
     onOpenKeyboard: () -> Unit,
     onOpenWriteSettings: () -> Unit,
     onOpenBatterySettings: () -> Unit,
-    onPickPhoneFolder: () -> Unit
+    onPickPhoneFolder: () -> Unit,
+    onOpenNotificationListener: () -> Unit = {}
 ) {
     val tokens = LocalOmniTokens.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -209,6 +210,15 @@ fun PermissionsBottomSheet(
                 onAction = onPickPhoneFolder,
                 actionLabel = if (snapshot.folderAccess) "বদলাও" else "ফোল্ডার দাও",
                 tag = "perm_row_folder"
+            )
+            PermissionStatusRow(
+                icon = Icons.Filled.Notifications,
+                title = "WhatsApp & Notification Reader",
+                subtitle = "WhatsApp অটো-রিপ্লাই ও গ্রুপ মেসেজ পড়ে সামারি দেওয়ার জন্য",
+                granted = snapshot.notificationAccess,
+                onAction = onOpenNotificationListener,
+                actionLabel = "চালু করো",
+                tag = "perm_row_notification_listener"
             )
 
             Spacer(modifier = Modifier.height(4.dp))
