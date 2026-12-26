@@ -1,6 +1,7 @@
 package com.example
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.Uri
@@ -23,11 +24,13 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import kotlinx.coroutines.launch
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
@@ -37,14 +40,20 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.res.painterResource
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.AsyncImage
 import com.example.data.AppTab
+import com.example.data.PhoneFileItem
 import com.example.service.LiveVoiceState
 import com.example.service.OmniCallService
+import com.example.service.PermissionManager
 import com.example.ui.OmniViewModel
 import com.example.ui.components.FloatingOmniBottomBar
+import com.example.ui.components.PermissionsBottomSheet
 import com.example.ui.components.SettingsBottomSheet
 import com.example.ui.screens.ChatPersonaScreen
 import com.example.ui.screens.ControlStudioScreen
@@ -53,6 +62,7 @@ import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.TasksSkillsScreen
 import com.example.ui.theme.LocalOmniTokens
 import com.example.ui.theme.OmniPersonaTheme
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -78,11 +88,15 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+@SuppressLint("BatteryLife")
 @Composable
 private fun OmniPersonaApp(viewModel: OmniViewModel) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val tokens = LocalOmniTokens.current
+
     val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val settingsLoaded by viewModel.settingsLoaded.collectAsStateWithLifecycle()
     val telemetry by viewModel.voiceTelemetry.collectAsStateWithLifecycle()
     val currentTab by viewModel.currentTab.collectAsStateWithLifecycle()
     val liveMood by viewModel.liveMood.collectAsStateWithLifecycle()
@@ -90,6 +104,7 @@ private fun OmniPersonaApp(viewModel: OmniViewModel) {
     val messages by viewModel.messages.collectAsStateWithLifecycle()
     val memories by viewModel.memories.collectAsStateWithLifecycle()
     val files by viewModel.files.collectAsStateWithLifecycle()
+    val phoneFiles by viewModel.phoneFiles.collectAsStateWithLifecycle()
     val evolveHistory by viewModel.evolveHistory.collectAsStateWithLifecycle()
     val skills by viewModel.skills.collectAsStateWithLifecycle()
     val osLogs by viewModel.osLogs.collectAsStateWithLifecycle()
@@ -97,6 +112,7 @@ private fun OmniPersonaApp(viewModel: OmniViewModel) {
     val wsConnected by viewModel.wsConnected.collectAsStateWithLifecycle()
     val wsStatus by viewModel.wsStatus.collectAsStateWithLifecycle()
     val showSettings by viewModel.showSettings.collectAsStateWithLifecycle()
+    val showPermissionsSheet by viewModel.showPermissionsSheet.collectAsStateWithLifecycle()
     val apiTestStatus by viewModel.apiTestStatus.collectAsStateWithLifecycle()
     val isTestingApi by viewModel.isTestingApi.collectAsStateWithLifecycle()
     val banner by viewModel.statusBanner.collectAsStateWithLifecycle()
@@ -107,6 +123,36 @@ private fun OmniPersonaApp(viewModel: OmniViewModel) {
 
     val snackbarHostState = remember { SnackbarHostState() }
     val uiScope = rememberCoroutineScope()
+
+    var permissionsSnapshot by remember(settings.safTreeUri) {
+        mutableStateOf(PermissionManager.snapshot(context, settings.safTreeUri))
+    }
+
+    // Refresh permissions live whenever the user returns from Android Settings
+    DisposableEffect(lifecycleOwner, settings.safTreeUri) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                permissionsSnapshot = PermissionManager.snapshot(context, settings.safTreeUri)
+                if (settings.safTreeUri.isNotBlank()) {
+                    viewModel.refreshPhoneFiles(settings.safTreeUri)
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    // Auto-open Permissions Setup Center once on first launch after DataStore loads
+    LaunchedEffect(settingsLoaded, settings.hasSeenPermissionsPrompt) {
+        if (settingsLoaded && !settings.hasSeenPermissionsPrompt) {
+            permissionsSnapshot = PermissionManager.snapshot(context, settings.safTreeUri)
+            if (!permissionsSnapshot.hasCoreControl) {
+                viewModel.setShowPermissionsSheet(true)
+            }
+            viewModel.onPermissionsPromptSeen()
+        }
+    }
+
     val safeOpenSettings: (Intent) -> Unit = { intent ->
         try {
             context.startActivity(intent)
@@ -116,6 +162,7 @@ private fun OmniPersonaApp(viewModel: OmniViewModel) {
             uiScope.launch { snackbarHostState.showSnackbar("সেটিংস খুলতে সমস্যা হয়েছে: ${e.localizedMessage ?: "error"}") }
         }
     }
+
     LaunchedEffect(banner) {
         if (!banner.isNullOrBlank()) {
             snackbarHostState.showSnackbar(banner!!)
@@ -139,10 +186,58 @@ private fun OmniPersonaApp(viewModel: OmniViewModel) {
         }
     }
 
-    // Runtime mic & notification permission launcher
+    // Batch runtime permissions launcher (Mic, Notifications, Calls, Contacts, SMS, Bluetooth)
+    val allRuntimePermissionsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        permissionsSnapshot = PermissionManager.snapshot(context, settings.safTreeUri)
+        uiScope.launch {
+            snackbarHostState.showSnackbar("পারমিশন আপডেট হয়েছে (${permissionsSnapshot.grantedCount}/${permissionsSnapshot.totalCount})")
+        }
+    }
+
+    // SAF folder picker for real phone files access (Play-compliant)
+    val safFolderPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) {
+            val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            try {
+                context.contentResolver.takePersistableUriPermission(uri, flags)
+            } catch (_: Exception) {
+            }
+            viewModel.onSafFolderGranted(uri.toString())
+            permissionsSnapshot = PermissionManager.snapshot(context, uri.toString())
+        }
+    }
+
+    // Pending copy/move target folder picker
+    var pendingFileOp by remember { mutableStateOf<Pair<PhoneFileItem, Boolean>?>(null) } // Boolean = isMove
+    val safTargetFolderPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { targetUri ->
+        val op = pendingFileOp
+        pendingFileOp = null
+        if (targetUri != null && op != null) {
+            val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            try {
+                context.contentResolver.takePersistableUriPermission(targetUri, flags)
+            } catch (_: Exception) {
+            }
+            val (item, isMove) = op
+            if (isMove) {
+                viewModel.movePhoneFileToFolder(item, targetUri.toString())
+            } else {
+                viewModel.copyPhoneFileToFolder(item, targetUri.toString())
+            }
+        }
+    }
+
+    // Runtime mic & notification permission launcher for quick voice toggle
     val voicePermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) { results ->
+        permissionsSnapshot = PermissionManager.snapshot(context, settings.safTreeUri)
         val micGranted = results[Manifest.permission.RECORD_AUDIO] == true
         if (micGranted) {
             viewModel.toggleMasterVoice()
@@ -165,6 +260,33 @@ private fun OmniPersonaApp(viewModel: OmniViewModel) {
             }.toTypedArray()
             voicePermissionLauncher.launch(perms)
         }
+    }
+
+    val openAccessibility = { safeOpenSettings(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+    val openOverlay = {
+        safeOpenSettings(
+            Intent(
+                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                Uri.parse("package:${context.packageName}")
+            )
+        )
+    }
+    val openKeyboard = { safeOpenSettings(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS)) }
+    val openWriteSettings = {
+        safeOpenSettings(
+            Intent(
+                Settings.ACTION_MANAGE_WRITE_SETTINGS,
+                Uri.parse("package:${context.packageName}")
+            )
+        )
+    }
+    val openBatterySettings = {
+        safeOpenSettings(
+            Intent(
+                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                Uri.parse("package:${context.packageName}")
+            )
+        )
     }
 
     // Back handler returns to Home from secondary tabs
@@ -228,6 +350,12 @@ private fun OmniPersonaApp(viewModel: OmniViewModel) {
                             )
                         },
                         onOpenSettings = { viewModel.setShowSettings(true) },
+                        grantedPermissionsCount = permissionsSnapshot.grantedCount,
+                        totalPermissionsCount = permissionsSnapshot.totalCount,
+                        onOpenPermissions = {
+                            permissionsSnapshot = PermissionManager.snapshot(context, settings.safTreeUri)
+                            viewModel.setShowPermissionsSheet(true)
+                        },
                         onSendText = { viewModel.processUserMessage(it, fromVoice = false) },
                         onSelectPersona = { viewModel.selectPersona(it) },
                         onNavigate = { viewModel.selectTab(it) }
@@ -255,21 +383,34 @@ private fun OmniPersonaApp(viewModel: OmniViewModel) {
                         studioFileName = studioFileName,
                         studioCode = studioCode,
                         savedFiles = files,
+                        phoneFiles = phoneFiles,
+                        hasFolderAccess = permissionsSnapshot.folderAccess,
+                        grantedPermissionsCount = permissionsSnapshot.grantedCount,
+                        totalPermissionsCount = permissionsSnapshot.totalCount,
+                        onOpenPermissions = {
+                            permissionsSnapshot = PermissionManager.snapshot(context, settings.safTreeUri)
+                            viewModel.setShowPermissionsSheet(true)
+                        },
+                        onQuickVoiceCommand = { viewModel.processUserMessage(it, fromVoice = false) },
                         onToggleOverlay = { viewModel.toggleFloatingOrb() },
-                        onOpenAccessibilitySettings = {
-                            safeOpenSettings(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                        onOpenAccessibilitySettings = openAccessibility,
+                        onOpenOverlaySettings = openOverlay,
+                        onOpenKeyboardSettings = openKeyboard,
+                        onPickPhoneFolder = { safFolderPickerLauncher.launch(null) },
+                        onRefreshPhoneFiles = { viewModel.refreshPhoneFiles() },
+                        onCreatePhoneFile = { name, content -> viewModel.createPhoneFile(name, content) },
+                        onReadPhoneFile = { item, cb -> viewModel.readPhoneFile(item, cb) },
+                        onSavePhoneFileEdit = { uri, content -> viewModel.savePhoneFileEdit(uri, content) },
+                        onRequestCopyPhoneFile = { item ->
+                            pendingFileOp = item to false
+                            safTargetFolderPickerLauncher.launch(null)
                         },
-                        onOpenOverlaySettings = {
-                            safeOpenSettings(
-                                Intent(
-                                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                                    Uri.parse("package:${context.packageName}")
-                                )
-                            )
+                        onRequestMovePhoneFile = { item ->
+                            pendingFileOp = item to true
+                            safTargetFolderPickerLauncher.launch(null)
                         },
-                        onOpenKeyboardSettings = {
-                            safeOpenSettings(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))
-                        },
+                        onDeletePhoneFile = { viewModel.deletePhoneFile(it) },
+                        onOpenPhoneFileExternal = { viewModel.openPhoneFileExternal(it) },
                         onAnswerCall = { OmniCallService.answerRingingCall(context) },
                         onEndCall = { OmniCallService.endCurrentCall(context) },
                         onToggleServer = { viewModel.toggleServerConnection() },
@@ -311,6 +452,25 @@ private fun OmniPersonaApp(viewModel: OmniViewModel) {
                     modifier = Modifier.align(Alignment.BottomCenter)
                 )
             }
+        }
+
+        if (showPermissionsSheet) {
+            PermissionsBottomSheet(
+                snapshot = permissionsSnapshot,
+                onDismiss = {
+                    viewModel.setShowPermissionsSheet(false)
+                    viewModel.onPermissionsPromptSeen()
+                },
+                onRequestAllRuntime = {
+                    allRuntimePermissionsLauncher.launch(PermissionManager.runtimePermissionsList())
+                },
+                onOpenAccessibility = openAccessibility,
+                onOpenOverlay = openOverlay,
+                onOpenKeyboard = openKeyboard,
+                onOpenWriteSettings = openWriteSettings,
+                onOpenBatterySettings = openBatterySettings,
+                onPickPhoneFolder = { safFolderPickerLauncher.launch(null) }
+            )
         }
 
         if (showSettings) {

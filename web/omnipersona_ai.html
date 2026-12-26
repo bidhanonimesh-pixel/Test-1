@@ -193,6 +193,11 @@
       ['#fb7185','#e11d48','#fb923c']
     ];
     let rec = null;
+    let currentAbort = null;
+    let activeGen = 0;
+    let lastSpokenText = '';
+    let lastSpeechStoppedAt = 0;
+    let restartTimer = null;
 
     function loadCfg() {
       try {
@@ -259,13 +264,47 @@
       return ['😊 প্রাণবন্ত', `তোমার '${text}' কথাটা শুনে ভালো লাগলো! আর একটু বলো না?`];
     }
 
-    async function fetchAiReply(text) {
+    function normalizeEcho(text) {
+      return (text || '').toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, ' ').replace(/\s+/g, ' ').trim();
+    }
+
+    function isLikelyEcho(heard) {
+      const speaking = isSpeakingNow();
+      const tail = (Date.now() - lastSpeechStoppedAt) < 650;
+      if (!speaking && !tail) return false;
+      const h = normalizeEcho(heard);
+      const s = normalizeEcho(lastSpokenText);
+      if (!h || !s) return false;
+      const interruptWords = ['থামো','থাম','শোনো','শুনো','দাঁড়াও','চুপ','হেই','stop','wait','hey','listen'];
+      if (interruptWords.some(w => h.includes(w))) return false;
+      const hTokens = h.split(' ').filter(t => t.length >= 2);
+      if (hTokens.length === 0) return true;
+      if (s.includes(h) && hTokens.length <= 4) return true;
+      const sSet = new Set(s.split(' ').filter(t => t.length >= 2));
+      const overlap = hTokens.filter(t => sSet.has(t)).length / hTokens.length;
+      return overlap >= 0.70 && hTokens.length <= 7;
+    }
+
+    function cancelOngoingTurn() {
+      activeGen++;
+      if (currentAbort) {
+        try { currentAbort.abort(); } catch (_) {}
+        currentAbort = null;
+      }
+      if ('speechSynthesis' in window) {
+        speechSynthesis.cancel();
+        lastSpeechStoppedAt = Date.now();
+      }
+    }
+
+    async function fetchAiReply(text, signal) {
       const cfg = loadCfg();
       const system = `You are a warm human-like ${persona} companion speaking natural Bengali in 1-3 short sentences.`;
       if (cfg.provider === 'gemini' && cfg.geminiKey) {
         const model = cfg.geminiModel || 'gemini-2.5-flash';
         const resp = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
           method: 'POST',
+          signal,
           headers: { 'Content-Type': 'application/json', 'x-goog-api-key': cfg.geminiKey },
           body: JSON.stringify({
             systemInstruction: { parts: [{ text: system }] },
@@ -282,6 +321,7 @@
       if (cfg.provider === 'openrouter' && cfg.openRouterKey) {
         const resp = await fetch('https://openrouter.ai/api/v1/chat/completions', {
           method: 'POST',
+          signal,
           headers: {
             'Content-Type': 'application/json',
             'Authorization': 'Bearer ' + cfg.openRouterKey
@@ -300,35 +340,53 @@
       return demoReply(text);
     }
 
-    function speak(text, resume) {
-      document.getElementById('statusHeading').textContent = 'কথা বলছি...';
+    function speak(text, myGen) {
+      lastSpokenText = text;
+      document.getElementById('statusHeading').textContent = liveOn ? 'কথা বলছি • বললেই থামবো' : 'কথা বলছি...';
       if ('speechSynthesis' in window) {
         const u = new SpeechSynthesisUtterance(text);
         u.lang = 'bn-BD';
-        u.onend = () => { if (liveOn && resume) startListening(); };
-        speechSynthesis.cancel(); speechSynthesis.speak(u);
-      } else if (liveOn && resume) {
-        setTimeout(startListening, 600);
+        u.onend = () => {
+          lastSpeechStoppedAt = Date.now();
+          if (myGen === activeGen && liveOn) {
+            document.getElementById('statusHeading').textContent = 'আমি শুনছি...';
+          }
+        };
+        speechSynthesis.cancel();
+        speechSynthesis.speak(u);
       }
     }
 
     async function handleInput(text, fromVoice) {
-      if (!text.trim()) return;
+      const cleaned = (text || '').trim();
+      if (!cleaned) return;
+      // User priority: cancel any in-flight response or speaker output immediately!
+      cancelOngoingTurn();
+      const myGen = activeGen;
+      currentAbort = new AbortController();
+
       turns++;
       document.getElementById('turnBadge').textContent = 'প্রশ্ন: ' + turns;
-      document.getElementById('heardBox').textContent = 'তুমি: ' + text;
-      document.getElementById('statusHeading').textContent = 'ভাবছি...';
+      document.getElementById('heardBox').textContent = 'তুমি: ' + cleaned;
+      document.getElementById('statusHeading').textContent = liveOn ? 'ভাবছি • বললেই শুনবো' : 'ভাবছি...';
+
       let mood, reply;
       try {
-        [mood, reply] = await fetchAiReply(text);
+        [mood, reply] = await fetchAiReply(cleaned, currentAbort.signal);
       } catch (err) {
-        [mood, reply] = demoReply(text);
+        if (err && err.name === 'AbortError') return;
+        [mood, reply] = demoReply(cleaned);
         mood = '⚠️ ' + (err.message || 'API error');
       }
+      if (myGen !== activeGen) return;
+
       document.getElementById('moodBadge').textContent = mood;
       document.getElementById('replyBox').textContent = reply;
-      document.getElementById('statusHeading').textContent = liveOn ? 'আমি শুনছি...' : 'ট্যাপ করো, কথা শুরু হোক';
-      if (fromVoice || liveOn) speak(reply, liveOn);
+      if (fromVoice || liveOn) {
+        speak(reply, myGen);
+      } else {
+        document.getElementById('statusHeading').textContent = 'ট্যাপ করো, কথা শুরু হোক';
+      }
     }
 
     function sendText() {
@@ -340,30 +398,73 @@
       return 'speechSynthesis' in window && speechSynthesis.speaking;
     }
 
+    function scheduleRestart(ms) {
+      if (!liveOn) return;
+      clearTimeout(restartTimer);
+      restartTimer = setTimeout(startListening, ms);
+    }
+
     function startListening() {
+      if (!liveOn) return;
       const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
       if (!SR) {
         document.getElementById('statusHeading').textContent = 'ব্রাউজার ভয়েস সাপোর্ট নেই';
         return;
       }
-      rec = new SR(); rec.lang = 'bn-BD'; rec.interimResults = false;
-      document.getElementById('statusHeading').textContent = 'আমি শুনছি...';
-      rec.onresult = (e) => handleInput(e.results[0][0].transcript, true);
-      rec.onerror = () => { if (liveOn) setTimeout(startListening, 400); };
-      rec.onend = () => { if (liveOn && !isSpeakingNow()) setTimeout(startListening, 350); };
-      try { rec.start(); } catch (_) {}
+      try {
+        if (rec) {
+          rec.onend = null;
+          rec.onerror = null;
+          rec.stop();
+        }
+      } catch (_) {}
+
+      rec = new SR();
+      rec.lang = 'bn-BD';
+      rec.continuous = true;
+      rec.interimResults = true;
+
+      if (!isSpeakingNow()) {
+        document.getElementById('statusHeading').textContent = 'আমি শুনছি...';
+      }
+
+      rec.onresult = (e) => {
+        for (let i = e.resultIndex; i < e.results.length; i++) {
+          const res = e.results[i];
+          const transcript = (res[0]?.transcript || '').trim();
+          if (!transcript || isLikelyEcho(transcript)) continue;
+
+          if (res.isFinal) {
+            handleInput(transcript, true);
+          } else {
+            // Instant barge-in on first genuine spoken word!
+            if (isSpeakingNow()) {
+              cancelOngoingTurn();
+              document.getElementById('statusHeading').textContent = 'আমি শুনছি...';
+            }
+            document.getElementById('heardBox').textContent = 'তুমি (লাইভ): ' + transcript;
+          }
+        }
+      };
+      rec.onerror = () => { if (liveOn) scheduleRestart(300); };
+      rec.onend = () => { if (liveOn) scheduleRestart(220); };
+      try { rec.start(); } catch (_) { scheduleRestart(400); }
     }
 
     function toggleVoice() {
       liveOn = !liveOn;
       document.getElementById('livePill').classList.toggle('live', liveOn);
-      document.getElementById('liveLabel').textContent = liveOn ? 'শুনছি (LIVE)' : 'অফ আছে';
+      document.getElementById('liveLabel').textContent = liveOn ? 'শুনছি (FULL)' : 'অফ আছে';
       document.getElementById('micRing').classList.toggle('active', liveOn);
       document.getElementById('eq').classList.toggle('live', liveOn);
       if (liveOn) startListening();
       else {
-        if (rec) try { rec.stop(); } catch (_) {}
-        if ('speechSynthesis' in window) speechSynthesis.cancel();
+        clearTimeout(restartTimer);
+        cancelOngoingTurn();
+        if (rec) {
+          rec.onend = null;
+          try { rec.stop(); } catch (_) {}
+        }
         document.getElementById('statusHeading').textContent = 'ট্যাপ করো, কথা শুরু হোক';
       }
     }

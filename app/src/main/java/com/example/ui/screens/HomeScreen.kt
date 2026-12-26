@@ -26,6 +26,7 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.ChatBubbleOutline
 import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SettingsRemote
 import androidx.compose.material.icons.filled.Timer
@@ -79,6 +80,9 @@ fun HomeScreen(
     onBargeInOrToggle: () -> Unit,
     onPickAvatar: () -> Unit,
     onOpenSettings: () -> Unit,
+    grantedPermissionsCount: Int = 0,
+    totalPermissionsCount: Int = 12,
+    onOpenPermissions: () -> Unit = {},
     onSendText: (String) -> Unit,
     onSelectPersona: (PersonaId) -> Unit,
     onNavigate: (AppTab) -> Unit,
@@ -95,8 +99,8 @@ fun HomeScreen(
     val timerLabel = "$minutes:$seconds"
 
     val statusHeading = when {
-        isThinking || telemetry.state == LiveVoiceState.THINKING -> "ভাবছি..."
-        telemetry.state == LiveVoiceState.SPEAKING -> "কথা বলছি..."
+        isThinking || telemetry.state == LiveVoiceState.THINKING -> if (telemetry.isMasterSwitchOn) "ভাবছি • বললেই শুনবো" else "ভাবছি..."
+        telemetry.state == LiveVoiceState.SPEAKING -> if (telemetry.isMasterSwitchOn) "কথা বলছি • বললেই থামবো" else "কথা বলছি..."
         telemetry.isMasterSwitchOn -> "আমি শুনছি..."
         else -> "ট্যাপ করো, কথা শুরু হোক"
     }
@@ -131,32 +135,69 @@ fun HomeScreen(
                 color = tokens.textSecondary.copy(alpha = 0.85f),
                 maxLines = 1
             )
-            Surface(
-                shape = RoundedCornerShape(50),
-                color = tokens.cardSurface,
-                modifier = Modifier
-                    .clip(RoundedCornerShape(50))
-                    .border(1.dp, tokens.cardBorder, RoundedCornerShape(50))
-                    .clickable { onOpenSettings() }
-                    .testTag("settings_badge_button")
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = tokens.cardSurface,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .border(
+                            1.dp,
+                            if (grantedPermissionsCount >= 8) tokens.accentTertiary.copy(alpha = 0.7f) else tokens.accentSecondary.copy(alpha = 0.7f),
+                            RoundedCornerShape(50)
+                        )
+                        .clickable { onOpenPermissions() }
+                        .testTag("permissions_badge_button")
                 ) {
-                    Text(
-                        text = settings.provider.shortBadge,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = tokens.accentTertiary,
-                        maxLines = 1
-                    )
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Icon(
-                        Icons.Filled.Settings,
-                        contentDescription = "Open Settings",
-                        tint = tokens.textPrimary,
-                        modifier = Modifier.size(16.dp)
-                    )
+                    Row(
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            Icons.Filled.Security,
+                            contentDescription = "Open Permissions Center",
+                            tint = if (grantedPermissionsCount >= 8) tokens.accentTertiary else tokens.accentSecondary,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Spacer(modifier = Modifier.width(3.dp))
+                        Text(
+                            text = "$grantedPermissionsCount/$totalPermissionsCount",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = tokens.textPrimary,
+                            maxLines = 1
+                        )
+                    }
+                }
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = tokens.cardSurface,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .border(1.dp, tokens.cardBorder, RoundedCornerShape(50))
+                        .clickable { onOpenSettings() }
+                        .testTag("settings_badge_button")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = settings.provider.shortBadge,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = tokens.accentTertiary,
+                            maxLines = 1
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Icon(
+                            Icons.Filled.Settings,
+                            contentDescription = "Open Settings",
+                            tint = tokens.textPrimary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
                 }
             }
         }

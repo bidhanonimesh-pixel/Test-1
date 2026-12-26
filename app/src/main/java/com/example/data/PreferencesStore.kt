@@ -47,6 +47,8 @@ class PreferencesStore(private val context: Context) {
         val CUSTOM_ACCENT = stringPreferencesKey("custom_accent_hex")
         val VERSION = stringPreferencesKey("current_version")
         val MOUNTED_WIDGETS = stringPreferencesKey("mounted_widgets_json")
+        val SAF_TREE_URI = stringPreferencesKey("saf_tree_uri")
+        val SEEN_PERM_PROMPT = booleanPreferencesKey("has_seen_permissions_prompt")
     }
 
     private fun readSettings(p: Preferences): OmniSettings = OmniSettings(
@@ -77,7 +79,9 @@ class PreferencesStore(private val context: Context) {
         cornerRadiusDp = p[Keys.CORNER_RADIUS] ?: 22,
         customAccentHex = p[Keys.CUSTOM_ACCENT] ?: "",
         currentVersion = p[Keys.VERSION] ?: "v2.0.0",
-        mountedWidgetsJson = p[Keys.MOUNTED_WIDGETS] ?: "[]"
+        mountedWidgetsJson = p[Keys.MOUNTED_WIDGETS] ?: "[]",
+        safTreeUri = p[Keys.SAF_TREE_URI] ?: "",
+        hasSeenPermissionsPrompt = p[Keys.SEEN_PERM_PROMPT] ?: false
     )
 
     val settings: Flow<OmniSettings> = context.omniDataStore.data
@@ -121,6 +125,8 @@ class PreferencesStore(private val context: Context) {
             p[Keys.CUSTOM_ACCENT] = next.customAccentHex
             p[Keys.VERSION] = next.currentVersion
             p[Keys.MOUNTED_WIDGETS] = next.mountedWidgetsJson
+            p[Keys.SAF_TREE_URI] = next.safTreeUri
+            p[Keys.SEEN_PERM_PROMPT] = next.hasSeenPermissionsPrompt
         }
     }
 }

@@ -104,8 +104,8 @@ fun LiveMicStatusPill(
     val dotColor = if (isLive) NeonEmerald else Color(0xFF6B7280)
     val label = when {
         !isLive -> "অফ আছে"
-        voiceState == LiveVoiceState.SPEAKING -> "বলছি"
-        voiceState == LiveVoiceState.THINKING -> "ভাবছি..."
+        voiceState == LiveVoiceState.SPEAKING -> "বলছি • শুনছি"
+        voiceState == LiveVoiceState.THINKING -> "ভাবছি • শুনছি"
         else -> "শুনছি (LIVE)"
     }
     Surface(

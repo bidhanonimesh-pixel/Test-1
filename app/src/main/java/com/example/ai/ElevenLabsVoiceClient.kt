@@ -21,13 +21,14 @@ import java.io.File
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 private const val TAG = "ElevenLabsVoice"
 
 /**
- * Handles ElevenLabs streaming TTS with safe async MediaPlayer lifecycle
- * plus an in-process Android TextToSpeech fallback so speech works even when
- * LiveVoiceForegroundService is stopped.
+ * Handles ElevenLabs streaming TTS with safe async MediaPlayer lifecycle,
+ * generation-based cancellation for instant barge-in priority, and an in-process
+ * Android TextToSpeech fallback when LiveVoiceForegroundService is stopped.
  */
 class ElevenLabsVoiceClient(private val context: Context) : TextToSpeech.OnInitListener {
 
@@ -36,8 +37,13 @@ class ElevenLabsVoiceClient(private val context: Context) : TextToSpeech.OnInitL
         .readTimeout(30, TimeUnit.SECONDS)
         .build()
 
+    private val playbackGeneration = AtomicLong(0L)
+
     @Volatile
     private var mediaPlayer: MediaPlayer? = null
+
+    @Volatile
+    private var currentLocalUtteranceId: String? = null
 
     private var localTts: TextToSpeech? = null
     @Volatile
@@ -56,14 +62,24 @@ class ElevenLabsVoiceClient(private val context: Context) : TextToSpeech.OnInitL
             localTtsReady = true
             localTts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                 override fun onStart(utteranceId: String?) {
-                    VoiceStateBus.update { it.copy(state = LiveVoiceState.SPEAKING, amplitude = 0.8f) }
+                    if (utteranceId == currentLocalUtteranceId) {
+                        VoiceStateBus.update { it.copy(state = LiveVoiceState.SPEAKING, amplitude = 0.8f) }
+                    }
                 }
+
                 override fun onDone(utteranceId: String?) {
-                    finishSpeaking(VoiceStateBus.telemetry.value.isMasterSwitchOn)
+                    if (utteranceId == currentLocalUtteranceId) {
+                        currentLocalUtteranceId = null
+                        finishSpeaking(VoiceStateBus.telemetry.value.isMasterSwitchOn)
+                    }
                 }
+
                 @Deprecated("Deprecated in Java")
                 override fun onError(utteranceId: String?) {
-                    finishSpeaking(VoiceStateBus.telemetry.value.isMasterSwitchOn)
+                    if (utteranceId == currentLocalUtteranceId) {
+                        currentLocalUtteranceId = null
+                        finishSpeaking(VoiceStateBus.telemetry.value.isMasterSwitchOn)
+                    }
                 }
             })
         }
@@ -72,7 +88,7 @@ class ElevenLabsVoiceClient(private val context: Context) : TextToSpeech.OnInitL
     fun speakLocalFallback(text: String, settings: OmniSettings, resumeAfter: Boolean) {
         val clean = text.replace(Regex("[*#`_]"), "").trim()
         if (clean.isBlank()) return
-        // If ForegroundService is active, delegate to it so it controls the mic loop cleanly.
+        // If ForegroundService is active, delegate to it so it controls echo tracking & full-duplex barge-in.
         if (VoiceStateBus.telemetry.value.isMasterSwitchOn) {
             VoiceStateBus.emit(VoiceEvent.SpeakRequest(clean, resumeAfter))
             return
@@ -89,10 +105,13 @@ class ElevenLabsVoiceClient(private val context: Context) : TextToSpeech.OnInitL
             }
             localTts?.setSpeechRate(settings.speechRate.coerceIn(0.7f, 1.4f))
             localTts?.setPitch(settings.speechPitch.coerceIn(0.7f, 1.5f))
-            VoiceStateBus.update { it.copy(lastAiReply = clean, state = LiveVoiceState.SPEAKING, amplitude = 0.72f) }
-            localTts?.speak(clean, TextToSpeech.QUEUE_FLUSH, null, UUID.randomUUID().toString())
+            val uid = UUID.randomUUID().toString()
+            currentLocalUtteranceId = uid
+            VoiceStateBus.markSpeechStarted(clean)
+            localTts?.speak(clean, TextToSpeech.QUEUE_FLUSH, null, uid)
         } catch (e: Exception) {
             Log.e(TAG, "Local TTS error", e)
+            currentLocalUtteranceId = null
             finishSpeaking(false)
         }
     }
@@ -105,16 +124,27 @@ class ElevenLabsVoiceClient(private val context: Context) : TextToSpeech.OnInitL
         val clean = text.replace(Regex("[*#`_]"), "").trim()
         if (clean.isBlank()) return false to null
 
+        val myGen = playbackGeneration.incrementAndGet()
+
         val apiKey = settings.elevenLabsKey.trim()
         if (apiKey.isBlank()) {
             VoiceStateBus.appendLog("ElevenLabs key empty -> Android TTS fallback")
-            speakLocalFallback(clean, settings, resumeListeningAfter)
+            if (playbackGeneration.get() == myGen) {
+                speakLocalFallback(clean, settings, resumeListeningAfter)
+            }
             return false to "ElevenLabs API key নেই — Android TTS ব্যবহার করা হলো।"
         }
 
         val (audioFile, fetchError) = withContext(Dispatchers.IO) {
             fetchMp3(clean, apiKey, settings)
         }
+
+        // If user interrupted while MP3 was downloading, discard immediately.
+        if (playbackGeneration.get() != myGen) {
+            audioFile?.delete()
+            return false to null
+        }
+
         if (audioFile == null) {
             VoiceStateBus.appendLog("ElevenLabs fallback: $fetchError")
             speakLocalFallback(clean, settings, resumeListeningAfter)
@@ -122,11 +152,13 @@ class ElevenLabsVoiceClient(private val context: Context) : TextToSpeech.OnInitL
         }
 
         return withContext(Dispatchers.Main) {
+            if (playbackGeneration.get() != myGen) {
+                audioFile.delete()
+                return@withContext false to null
+            }
             try {
-                stopPlayback()
-                VoiceStateBus.update {
-                    it.copy(state = LiveVoiceState.SPEAKING, lastAiReply = clean, amplitude = 0.85f)
-                }
+                releaseCurrentMediaPlayerOnly()
+                VoiceStateBus.markSpeechStarted(clean)
                 val mp = MediaPlayer().apply {
                     setAudioAttributes(
                         AudioAttributes.Builder()
@@ -136,21 +168,31 @@ class ElevenLabsVoiceClient(private val context: Context) : TextToSpeech.OnInitL
                     )
                     setDataSource(audioFile.absolutePath)
                     setOnPreparedListener { player ->
+                        if (playbackGeneration.get() != myGen) {
+                            releasePlayer(player, audioFile)
+                            return@setOnPreparedListener
+                        }
                         try {
                             player.start()
                         } catch (e: Exception) {
                             Log.e(TAG, "MediaPlayer start failed", e)
                             releasePlayer(player, audioFile)
-                            finishSpeaking(resumeListeningAfter)
+                            if (playbackGeneration.get() == myGen) {
+                                finishSpeaking(resumeListeningAfter)
+                            }
                         }
                     }
                     setOnCompletionListener { player ->
                         releasePlayer(player, audioFile)
-                        finishSpeaking(resumeListeningAfter)
+                        if (playbackGeneration.get() == myGen) {
+                            finishSpeaking(resumeListeningAfter)
+                        }
                     }
                     setOnErrorListener { player, _, _ ->
                         releasePlayer(player, audioFile)
-                        finishSpeaking(resumeListeningAfter)
+                        if (playbackGeneration.get() == myGen) {
+                            finishSpeaking(resumeListeningAfter)
+                        }
                         true
                     }
                     prepareAsync()
@@ -160,7 +202,9 @@ class ElevenLabsVoiceClient(private val context: Context) : TextToSpeech.OnInitL
             } catch (e: Exception) {
                 Log.e(TAG, "Playback error", e)
                 audioFile.delete()
-                speakLocalFallback(clean, settings, resumeListeningAfter)
+                if (playbackGeneration.get() == myGen) {
+                    speakLocalFallback(clean, settings, resumeListeningAfter)
+                }
                 false to (e.localizedMessage ?: "Audio playback error")
             }
         }
@@ -203,6 +247,19 @@ class ElevenLabsVoiceClient(private val context: Context) : TextToSpeech.OnInitL
         }
     }
 
+    private fun releaseCurrentMediaPlayerOnly() {
+        val mp = mediaPlayer
+        mediaPlayer = null
+        if (mp != null) {
+            try {
+                if (mp.isPlaying) mp.stop()
+                mp.reset()
+                mp.release()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
     private fun releasePlayer(player: MediaPlayer, file: File?) {
         try {
             player.reset()
@@ -214,31 +271,30 @@ class ElevenLabsVoiceClient(private val context: Context) : TextToSpeech.OnInitL
     }
 
     private fun finishSpeaking(resume: Boolean) {
+        VoiceStateBus.markSpeechStopped()
         val current = VoiceStateBus.telemetry.value
         if (current.isMasterSwitchOn && resume) {
-            VoiceStateBus.update {
-                it.copy(state = LiveVoiceState.RESUME, turnCount = it.turnCount + 1, amplitude = 0.14f)
-            }
-            VoiceStateBus.emit(VoiceEvent.StopSpeakingBargeIn)
+            VoiceStateBus.emit(VoiceEvent.SpeechCompleted(resume = true))
         } else {
-            VoiceStateBus.update { it.copy(state = LiveVoiceState.OFF, amplitude = 0.06f) }
+            VoiceStateBus.update {
+                it.copy(
+                    state = if (it.isMasterSwitchOn) LiveVoiceState.LISTENING else LiveVoiceState.OFF,
+                    amplitude = 0.08f
+                )
+            }
         }
     }
 
+    /** Stops speaker audio immediately without interrupting the always-open microphone. */
     fun stopPlayback() {
-        try {
-            mediaPlayer?.let { mp ->
-                if (mp.isPlaying) mp.stop()
-                mp.reset()
-                mp.release()
-            }
-        } catch (_: Exception) {
-        }
-        mediaPlayer = null
+        playbackGeneration.incrementAndGet()
+        currentLocalUtteranceId = null
+        releaseCurrentMediaPlayerOnly()
         try {
             localTts?.stop()
         } catch (_: Exception) {
         }
+        VoiceStateBus.markSpeechStopped()
     }
 
     fun shutdown() {

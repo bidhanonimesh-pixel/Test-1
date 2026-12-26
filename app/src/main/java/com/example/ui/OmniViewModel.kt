@@ -24,7 +24,9 @@ import com.example.data.OmniDatabase
 import com.example.data.OmniRepository
 import com.example.data.OmniSettings
 import com.example.data.PersonaId
+import com.example.data.PhoneFileItem
 import com.example.data.PreferencesStore
+import com.example.data.SafFileManager
 import com.example.data.SkillEntity
 import com.example.data.SubAgentStep
 import com.example.data.ThemePreset
@@ -36,6 +38,8 @@ import com.example.service.VoiceEvent
 import com.example.service.VoiceStateBus
 import com.example.service.VoiceTelemetry
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -43,8 +47,10 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.atomic.AtomicLong
 
 class OmniViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -110,6 +116,15 @@ class OmniViewModel(application: Application) : AndroidViewModel(application) {
     private val _showSettings = MutableStateFlow(false)
     val showSettings: StateFlow<Boolean> = _showSettings.asStateFlow()
 
+    private val _showPermissionsSheet = MutableStateFlow(false)
+    val showPermissionsSheet: StateFlow<Boolean> = _showPermissionsSheet.asStateFlow()
+
+    private val _settingsLoaded = MutableStateFlow(false)
+    val settingsLoaded: StateFlow<Boolean> = _settingsLoaded.asStateFlow()
+
+    private val _phoneFiles = MutableStateFlow<List<PhoneFileItem>>(emptyList())
+    val phoneFiles: StateFlow<List<PhoneFileItem>> = _phoneFiles.asStateFlow()
+
     private val _apiTestStatus = MutableStateFlow<String?>(null)
     val apiTestStatus: StateFlow<String?> = _apiTestStatus.asStateFlow()
 
@@ -130,17 +145,26 @@ class OmniViewModel(application: Application) : AndroidViewModel(application) {
     private val _evolvePatchCode = MutableStateFlow(defaultPatchTemplate())
     val evolvePatchCode: StateFlow<String> = _evolvePatchCode.asStateFlow()
 
+    private var activeReplyJob: Job? = null
+    private val replyGeneration = AtomicLong(0L)
+
     init {
         viewModelScope.launch {
             repository.seedDefaultsIfEmpty()
             val s = prefs.settings.first()
             _liveMood.value = s.persona.defaultMood
             syncVoicePrefs(s)
+            _settingsLoaded.value = true
+            if (s.safTreeUri.isNotBlank()) {
+                refreshPhoneFiles(s.safTreeUri)
+            }
         }
         viewModelScope.launch {
             VoiceStateBus.events.collect { event ->
                 when (event) {
                     is VoiceEvent.FinalUtterance -> processUserMessage(event.text, fromVoice = event.fromVoice)
+                    is VoiceEvent.CancelActiveGeneration -> cancelActiveReplyGeneration()
+                    is VoiceEvent.StopSpeakingBargeIn -> elevenLabs.stopPlayback()
                     is VoiceEvent.ToggleMasterSwitch -> toggleMasterVoice()
                     else -> Unit
                 }
@@ -156,8 +180,116 @@ class OmniViewModel(application: Application) : AndroidViewModel(application) {
         _showSettings.value = show
     }
 
+    fun setShowPermissionsSheet(show: Boolean) {
+        _showPermissionsSheet.value = show
+    }
+
+    fun onPermissionsPromptSeen() {
+        viewModelScope.launch {
+            prefs.update { it.copy(hasSeenPermissionsPrompt = true) }
+        }
+    }
+
     fun dismissBanner() {
         _statusBanner.value = null
+    }
+
+    // SAF Real Phone Files operations
+    fun onSafFolderGranted(treeUriString: String) {
+        viewModelScope.launch {
+            prefs.update { it.copy(safTreeUri = treeUriString) }
+            refreshPhoneFiles(treeUriString)
+            _statusBanner.value = "ফোনের ফোল্ডার অ্যাক্সেস চালু হয়েছে!"
+        }
+    }
+
+    fun refreshPhoneFiles(treeUriOverride: String? = null) {
+        viewModelScope.launch {
+            val uriStr = treeUriOverride ?: prefs.settings.first().safTreeUri
+            if (uriStr.isBlank()) {
+                _phoneFiles.value = emptyList()
+                return@launch
+            }
+            val list = withContext(Dispatchers.IO) {
+                SafFileManager.listFiles(getApplication(), uriStr)
+            }
+            _phoneFiles.value = list
+        }
+    }
+
+    fun createPhoneFile(name: String, content: String) {
+        viewModelScope.launch {
+            val uriStr = prefs.settings.first().safTreeUri
+            val (created, err) = withContext(Dispatchers.IO) {
+                SafFileManager.createFile(getApplication(), uriStr, name, "text/plain", content)
+            }
+            if (created != null) {
+                _statusBanner.value = "তৈরি হয়েছে: ${created.name}"
+                refreshPhoneFiles(uriStr)
+            } else {
+                _statusBanner.value = err ?: "ফাইল তৈরি করা যায়নি"
+            }
+        }
+    }
+
+    fun readPhoneFile(item: PhoneFileItem, onLoaded: (String) -> Unit) {
+        viewModelScope.launch {
+            val (text, err) = withContext(Dispatchers.IO) {
+                SafFileManager.readText(getApplication(), item.uri)
+            }
+            if (text != null) {
+                onLoaded(text)
+            } else {
+                _statusBanner.value = err ?: "ফাইল পড়া যায়নি"
+            }
+        }
+    }
+
+    fun savePhoneFileEdit(docUri: String, content: String) {
+        viewModelScope.launch {
+            val (ok, err) = withContext(Dispatchers.IO) {
+                SafFileManager.writeText(getApplication(), docUri, content)
+            }
+            _statusBanner.value = if (ok) "ফাইল সেভ করা হয়েছে!" else (err ?: "সেভ করতে সমস্যা হয়েছে")
+            refreshPhoneFiles()
+        }
+    }
+
+    fun copyPhoneFileToFolder(item: PhoneFileItem, targetTreeUri: String, newName: String = item.name) {
+        viewModelScope.launch {
+            val (ok, err) = withContext(Dispatchers.IO) {
+                SafFileManager.copyFile(getApplication(), item.uri, targetTreeUri, newName, item.mimeType)
+            }
+            _statusBanner.value = if (ok) "কপি সম্পন্ন: $newName" else (err ?: "কপি করা যায়নি")
+            refreshPhoneFiles()
+        }
+    }
+
+    fun movePhoneFileToFolder(item: PhoneFileItem, targetTreeUri: String, newName: String = item.name) {
+        viewModelScope.launch {
+            val (ok, err) = withContext(Dispatchers.IO) {
+                SafFileManager.moveFile(getApplication(), item.uri, targetTreeUri, newName, item.mimeType)
+            }
+            _statusBanner.value = if (ok) "মুভ সম্পন্ন: $newName" else (err ?: "মুভ করা যায়নি")
+            refreshPhoneFiles()
+        }
+    }
+
+    fun deletePhoneFile(item: PhoneFileItem) {
+        viewModelScope.launch {
+            val (ok, err) = withContext(Dispatchers.IO) {
+                SafFileManager.deleteFile(getApplication(), item.uri)
+            }
+            _statusBanner.value = if (ok) "ডিলিট হয়েছে: ${item.name}" else (err ?: "ডিলিট করা যায়নি")
+            refreshPhoneFiles()
+        }
+    }
+
+    fun openPhoneFileExternal(item: PhoneFileItem) {
+        val ok = SafFileManager.openFileExternal(getApplication(), item.uri, item.mimeType)
+        if (!ok) {
+            _statusBanner.value = "এই ফাইলটি খোলার মতো অ্যাপ ফোনে পাওয়া যায়নি"
+        }
     }
 
     fun updateSettings(transform: (OmniSettings) -> OmniSettings) {
@@ -253,8 +385,16 @@ class OmniViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun bargeInStopSpeaking() {
+    private fun cancelActiveReplyGeneration() {
+        replyGeneration.incrementAndGet()
+        activeReplyJob?.cancel()
+        activeReplyJob = null
+        _isThinking.value = false
         elevenLabs.stopPlayback()
+    }
+
+    fun bargeInStopSpeaking() {
+        cancelActiveReplyGeneration()
         VoiceStateBus.emit(VoiceEvent.StopSpeakingBargeIn)
     }
 
@@ -262,9 +402,14 @@ class OmniViewModel(application: Application) : AndroidViewModel(application) {
         val text = rawText.trim()
         if (text.isBlank()) return
 
-        viewModelScope.launch {
+        // User-priority preemption: immediately abort any previous answer or speech!
+        cancelActiveReplyGeneration()
+        val myGen = replyGeneration.incrementAndGet()
+
+        activeReplyJob = viewModelScope.launch {
             try {
                 val currentSettings = prefs.settings.first()
+                if (replyGeneration.get() != myGen) return@launch
                 val persona = currentSettings.persona
 
                 repository.addMessage("user", persona.key, _liveMood.value, text, fromVoice)
@@ -276,9 +421,10 @@ class OmniViewModel(application: Application) : AndroidViewModel(application) {
                     if (osCmd.newTheme != null) {
                         prefs.update { it.copy(themePreset = osCmd.newTheme, customAccentHex = "") }
                     }
+                    if (replyGeneration.get() != myGen) return@launch
                     repository.addMessage("ai", persona.key, _liveMood.value, osCmd.confirmationSpeech, fromVoice)
                     VoiceStateBus.update { it.copy(lastAiReply = osCmd.confirmationSpeech) }
-                    speakReply(osCmd.confirmationSpeech, currentSettings, fromVoice)
+                    speakReply(osCmd.confirmationSpeech, currentSettings, resume = voiceTelemetry.value.isMasterSwitchOn)
                     return@launch
                 }
 
@@ -293,6 +439,9 @@ class OmniViewModel(application: Application) : AndroidViewModel(application) {
                     extraBuckets = emotionBuckets.value,
                     recentContext = recent
                 )
+
+                // Drop stale response if user interrupted with a newer question!
+                if (replyGeneration.get() != myGen) return@launch
 
                 if (!result.extractedName.isNullOrBlank()) {
                     prefs.update { it.copy(userName = result.extractedName) }
@@ -324,6 +473,7 @@ class OmniViewModel(application: Application) : AndroidViewModel(application) {
                     _statusBanner.value = "${result.providerUsed}: ${result.errorNote}"
                 }
 
+                if (replyGeneration.get() != myGen) return@launch
                 if (fromVoice || voiceTelemetry.value.isMasterSwitchOn) {
                     speakReply(result.text, currentSettings, resume = voiceTelemetry.value.isMasterSwitchOn)
                 } else {
@@ -332,10 +482,16 @@ class OmniViewModel(application: Application) : AndroidViewModel(application) {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
-                _statusBanner.value = "Error: ${e.localizedMessage ?: "Unexpected error"}"
-                VoiceStateBus.update { it.copy(state = LiveVoiceState.OFF) }
+                if (replyGeneration.get() == myGen) {
+                    _statusBanner.value = "Error: ${e.localizedMessage ?: "Unexpected error"}"
+                    VoiceStateBus.update {
+                        it.copy(state = if (it.isMasterSwitchOn) LiveVoiceState.LISTENING else LiveVoiceState.OFF)
+                    }
+                }
             } finally {
-                _isThinking.value = false
+                if (replyGeneration.get() == myGen) {
+                    _isThinking.value = false
+                }
             }
         }
     }

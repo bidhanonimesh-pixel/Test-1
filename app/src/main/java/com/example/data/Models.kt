@@ -241,5 +241,7 @@ data class OmniSettings(
     val cornerRadiusDp: Int = 22,
     val customAccentHex: String = "",
     val currentVersion: String = "v2.0.0",
-    val mountedWidgetsJson: String = "[]"
+    val mountedWidgetsJson: String = "[]",
+    val safTreeUri: String = "",
+    val hasSeenPermissionsPrompt: Boolean = false
 )
