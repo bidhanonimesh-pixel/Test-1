@@ -129,53 +129,101 @@ async def api_chat(req: ChatRequest) -> dict[str, Any]:
     system_prompt = req.system or PERSONA_PROMPTS.get(req.persona, PERSONA_PROMPTS["girlfriend"])
     provider = req.provider.lower()
 
+    if provider == "gemini":
+        key = req.api_key or os.getenv("GEMINI_API_KEY", "")
+        if not key:
+            reply, mood = emotional_demo_reply(req.message, req.persona)
+            return {"reply": reply, "mood": mood, "provider": "demo_fallback"}
+        model_id = (req.model or "gemini-2.5-flash").strip()
+        try:
+            async with httpx.AsyncClient(timeout=30.0) as client:
+                resp = await client.post(
+                    f"https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent",
+                    headers={
+                        "x-goog-api-key": key,
+                        "content-type": "application/json",
+                    },
+                    json={
+                        "systemInstruction": {"parts": [{"text": system_prompt}]},
+                        "contents": [{"role": "user", "parts": [{"text": req.message}]}],
+                        "generationConfig": {"maxOutputTokens": 450, "temperature": 0.8},
+                    },
+                )
+        except httpx.HTTPError as exc:
+            raise HTTPException(status_code=502, detail=f"Gemini network error: {exc}") from exc
+        if resp.status_code != 200:
+            raise HTTPException(status_code=resp.status_code, detail=resp.text)
+        data = resp.json()
+        candidates = data.get("candidates") or []
+        parts = candidates[0].get("content", {}).get("parts", []) if candidates else []
+        text = "".join(p.get("text", "") for p in parts).strip()
+        if not text:
+            raise HTTPException(status_code=502, detail="Empty Gemini response")
+        return {"reply": text, "mood": "✨ উচ্ছ্বসিত", "provider": "gemini"}
+
     if provider == "anthropic":
         key = req.api_key or os.getenv("ANTHROPIC_API_KEY", "")
         if not key:
             reply, mood = emotional_demo_reply(req.message, req.persona)
             return {"reply": reply, "mood": mood, "provider": "demo_fallback"}
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            resp = await client.post(
-                "https://api.anthropic.com/v1/messages",
-                headers={
-                    "x-api-key": key,
-                    "anthropic-version": "2023-06-01",
-                    "content-type": "application/json",
-                },
-                json={
-                    "model": req.model or "claude-3-5-sonnet-20241022",
-                    "max_tokens": 300,
-                    "system": system_prompt,
-                    "messages": [{"role": "user", "content": req.message}],
-                },
-            )
-            if resp.status_code != 200:
-                raise HTTPException(status_code=resp.status_code, detail=resp.text)
-            data = resp.json()
-            text = data["content"][0]["text"]
-            return {"reply": text, "mood": "✨ উচ্ছ্বসিত", "provider": "anthropic"}
+        try:
+            async with httpx.AsyncClient(timeout=30.0) as client:
+                resp = await client.post(
+                    "https://api.anthropic.com/v1/messages",
+                    headers={
+                        "x-api-key": key,
+                        "anthropic-version": "2023-06-01",
+                        "content-type": "application/json",
+                    },
+                    json={
+                        "model": (req.model or "claude-sonnet-4-20250514").strip(),
+                        "max_tokens": 400,
+                        "system": system_prompt,
+                        "messages": [{"role": "user", "content": req.message}],
+                    },
+                )
+        except httpx.HTTPError as exc:
+            raise HTTPException(status_code=502, detail=f"Anthropic network error: {exc}") from exc
+        if resp.status_code != 200:
+            raise HTTPException(status_code=resp.status_code, detail=resp.text)
+        data = resp.json()
+        blocks = data.get("content") or []
+        text = next((b.get("text", "") for b in blocks if b.get("text")), "").strip()
+        if not text:
+            raise HTTPException(status_code=502, detail="Empty Anthropic response")
+        return {"reply": text, "mood": "✨ উচ্ছ্বসিত", "provider": "anthropic"}
 
     if provider == "openrouter":
         key = req.api_key or os.getenv("OPENROUTER_API_KEY", "")
         if not key:
             reply, mood = emotional_demo_reply(req.message, req.persona)
             return {"reply": reply, "mood": mood, "provider": "demo_fallback"}
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            resp = await client.post(
-                "https://openrouter.ai/api/v1/chat/completions",
-                headers={"Authorization": f"Bearer {key}"},
-                json={
-                    "model": req.model or "openai/gpt-4o-mini",
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": req.message},
-                    ],
-                },
-            )
-            if resp.status_code != 200:
-                raise HTTPException(status_code=resp.status_code, detail=resp.text)
-            text = resp.json()["choices"][0]["message"]["content"]
-            return {"reply": text, "mood": "😊 প্রাণবন্ত", "provider": "openrouter"}
+        try:
+            async with httpx.AsyncClient(timeout=30.0) as client:
+                resp = await client.post(
+                    "https://openrouter.ai/api/v1/chat/completions",
+                    headers={
+                        "Authorization": f"Bearer {key}",
+                        "HTTP-Referer": "https://omnipersona.local",
+                        "X-Title": "OmniPersona AI",
+                    },
+                    json={
+                        "model": (req.model or "openai/gpt-4o-mini").strip(),
+                        "messages": [
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": req.message},
+                        ],
+                    },
+                )
+        except httpx.HTTPError as exc:
+            raise HTTPException(status_code=502, detail=f"OpenRouter network error: {exc}") from exc
+        if resp.status_code != 200:
+            raise HTTPException(status_code=resp.status_code, detail=resp.text)
+        choices = resp.json().get("choices") or []
+        text = (choices[0].get("message", {}).get("content", "") if choices else "").strip()
+        if not text:
+            raise HTTPException(status_code=502, detail="Empty OpenRouter response")
+        return {"reply": text, "mood": "😊 প্রাণবন্ত", "provider": "openrouter"}
 
     reply, mood = emotional_demo_reply(req.message, req.persona)
     return {"reply": reply, "mood": mood, "provider": "demo"}
@@ -189,27 +237,41 @@ async def api_voice_elevenlabs(req: ElevenLabsRequest) -> StreamingResponse:
     voice_id = req.voice_id or os.getenv("ELEVENLABS_DEFAULT_VOICE_ID", "21m00Tcm4TlvDq8ikWAM")
     url = f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}/stream"
 
-    async def audio_stream():
-        async with httpx.AsyncClient(timeout=45.0) as client:
-            async with client.stream(
-                "POST",
-                url,
-                headers={"xi-api-key": key, "Accept": "audio/mpeg"},
-                json={
-                    "text": req.text,
-                    "model_id": req.model_id,
-                    "voice_settings": {
-                        "stability": req.stability,
-                        "similarity_boost": req.similarity_boost,
-                        "style": req.style,
-                        "use_speaker_boost": True,
-                    },
+    client = httpx.AsyncClient(timeout=45.0)
+    try:
+        http_req = client.build_request(
+            "POST",
+            url,
+            headers={"xi-api-key": key, "Accept": "audio/mpeg"},
+            json={
+                "text": req.text,
+                "model_id": req.model_id,
+                "voice_settings": {
+                    "stability": req.stability,
+                    "similarity_boost": req.similarity_boost,
+                    "style": req.style,
+                    "use_speaker_boost": True,
                 },
-            ) as resp:
-                if resp.status_code != 200:
-                    raise HTTPException(status_code=resp.status_code, detail="ElevenLabs TTS error")
-                async for chunk in resp.aiter_bytes():
-                    yield chunk
+            },
+        )
+        resp = await client.send(http_req, stream=True)
+    except httpx.HTTPError as exc:
+        await client.aclose()
+        raise HTTPException(status_code=502, detail=f"ElevenLabs network error: {exc}") from exc
+
+    if resp.status_code != 200:
+        detail = (await resp.aread()).decode(errors="replace")[:300]
+        await resp.aclose()
+        await client.aclose()
+        raise HTTPException(status_code=resp.status_code, detail=detail or "ElevenLabs TTS error")
+
+    async def audio_stream():
+        try:
+            async for chunk in resp.aiter_bytes():
+                yield chunk
+        finally:
+            await resp.aclose()
+            await client.aclose()
 
     return StreamingResponse(audio_stream(), media_type="audio/mpeg")
 
@@ -302,5 +364,9 @@ async def ws_live(websocket: WebSocket) -> None:
                     }
                 )
     except WebSocketDisconnect:
+        pass
+    except Exception:
+        pass
+    finally:
         if websocket in ACTIVE_SOCKETS:
             ACTIVE_SOCKETS.remove(websocket)

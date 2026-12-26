@@ -51,7 +51,11 @@ class OmniCallService : Service() {
                 return false
             }
             return try {
-                val telecom = context.getSystemService(Context.TELECOM_SERVICE) as TelecomManager
+                val telecom = context.getSystemService(Context.TELECOM_SERVICE) as? TelecomManager
+                    ?: run {
+                        VoiceStateBus.appendLog("Telecom service unavailable")
+                        return false
+                    }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     @Suppress("DEPRECATION")
                     telecom.acceptRingingCall()
@@ -77,7 +81,11 @@ class OmniCallService : Service() {
                 return false
             }
             return try {
-                val telecom = context.getSystemService(Context.TELECOM_SERVICE) as TelecomManager
+                val telecom = context.getSystemService(Context.TELECOM_SERVICE) as? TelecomManager
+                    ?: run {
+                        VoiceStateBus.appendLog("Telecom service unavailable")
+                        return false
+                    }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                     @Suppress("DEPRECATION")
                     val ended = telecom.endCall()

@@ -23,9 +23,17 @@ class LiveWebSocketClient(
 
     fun connect(serverHttpUrl: String) {
         disconnect()
-        val wsUrl = serverHttpUrl.trim().trimEnd('/')
-            .replace("https://", "wss://")
-            .replace("http://", "ws://") + "/ws/live"
+        val trimmed = serverHttpUrl.trim().trimEnd('/')
+        if (trimmed.isBlank() ||
+            (!trimmed.startsWith("http://") && !trimmed.startsWith("https://") &&
+                !trimmed.startsWith("ws://") && !trimmed.startsWith("wss://"))
+        ) {
+            onConnectionState(false, "Invalid Server URL (use http:// or https://)")
+            return
+        }
+        val wsUrl = trimmed
+            .replaceFirst("https://", "wss://")
+            .replaceFirst("http://", "ws://") + "/ws/live"
 
         val request = try {
             Request.Builder().url(wsUrl).build()

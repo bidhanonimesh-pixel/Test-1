@@ -25,7 +25,14 @@ object OsCommandDispatcher {
             val stopIntent = Intent(context, LiveVoiceForegroundService::class.java).apply {
                 action = LiveVoiceForegroundService.ACTION_STOP
             }
-            context.startService(stopIntent)
+            try {
+                context.startService(stopIntent)
+            } catch (e: Exception) {
+                VoiceStateBus.appendLog("Stop service fallback: ${e.message}")
+                VoiceStateBus.update {
+                    it.copy(isMasterSwitchOn = false, state = com.example.service.LiveVoiceState.OFF)
+                }
+            }
             VoiceStateBus.appendLog("Voice stopped by command")
             return OsCommandResult(true, "ঠিক আছে, ভয়েস বন্ধ করে দিলাম। ডাকলেই আবার আসবো!", actionSummary = "Stop Voice")
         }

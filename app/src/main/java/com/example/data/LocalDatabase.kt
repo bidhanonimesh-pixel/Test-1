@@ -181,7 +181,7 @@ abstract class OmniDatabase : RoomDatabase() {
                     context.applicationContext,
                     OmniDatabase::class.java,
                     "omnipersona_local.db"
-                ).fallbackToDestructiveMigration().build().also { INSTANCE = it }
+                ).fallbackToDestructiveMigration(dropAllTables = true).build().also { INSTANCE = it }
             }
     }
 }

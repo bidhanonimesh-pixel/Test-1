@@ -165,10 +165,15 @@ class OmniAccessibilityService : AccessibilityService() {
             if (targetPkg != null) {
                 val launch = pm.getLaunchIntentForPackage(targetPkg)
                 if (launch != null) {
-                    launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    context.startActivity(launch)
-                    VoiceStateBus.appendLog("Launched app: $targetPkg")
-                    return true
+                    return try {
+                        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        context.startActivity(launch)
+                        VoiceStateBus.appendLog("Launched app: $targetPkg")
+                        true
+                    } catch (e: Exception) {
+                        VoiceStateBus.appendLog("Failed to launch $targetPkg: ${e.message}")
+                        false
+                    }
                 }
             }
             return false

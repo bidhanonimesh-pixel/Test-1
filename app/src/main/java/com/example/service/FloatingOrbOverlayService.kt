@@ -40,7 +40,11 @@ class FloatingOrbOverlayService : Service() {
 
     @SuppressLint("ClickableViewAccessibility")
     private fun createOrb() {
-        windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+        windowManager = getSystemService(WINDOW_SERVICE) as? WindowManager ?: run {
+            VoiceStateBus.appendLog("WindowManager unavailable")
+            stopSelf()
+            return
+        }
         val sizePx = dp(60)
         val layoutFlag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
@@ -112,7 +116,10 @@ class FloatingOrbOverlayService : Service() {
                     if (abs(dx) > 10 || abs(dy) > 10) moved = true
                     params.x = initX + dx
                     params.y = initY + dy
-                    windowManager?.updateViewLayout(container, params)
+                    try {
+                        windowManager?.updateViewLayout(container, params)
+                    } catch (_: Exception) {
+                    }
                     true
                 }
                 MotionEvent.ACTION_UP -> {

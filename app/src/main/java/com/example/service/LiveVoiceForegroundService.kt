@@ -53,7 +53,11 @@ class LiveVoiceForegroundService : Service(), TextToSpeech.OnInitListener {
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
-        tts = TextToSpeech(this, this)
+        try {
+            tts = TextToSpeech(this, this)
+        } catch (e: Exception) {
+            VoiceStateBus.appendLog("TTS init unavailable: ${e.message}")
+        }
         observeVoiceEvents()
     }
 
@@ -96,8 +100,12 @@ class LiveVoiceForegroundService : Service(), TextToSpeech.OnInitListener {
                 return START_STICKY
             }
             ACTION_START, null -> {
-                startForegroundSafe()
-                startMasterVoice()
+                if (startForegroundSafe()) {
+                    startMasterVoice()
+                } else {
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
             }
         }
         return START_STICKY
@@ -124,21 +132,29 @@ class LiveVoiceForegroundService : Service(), TextToSpeech.OnInitListener {
         }
     }
 
-    private fun startForegroundSafe() {
+    private fun startForegroundSafe(): Boolean {
         val notification = buildNotification()
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-                } else {
-                    0
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val hasMic = ContextCompat.checkSelfPermission(
+                    this,
+                    Manifest.permission.RECORD_AUDIO
+                ) == PackageManager.PERMISSION_GRANTED
+                if (!hasMic && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    VoiceStateBus.appendLog("Mic permission required before foreground voice start")
+                    return false
                 }
+                val type = if (hasMic) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0
                 startForeground(NOTIFICATION_ID, notification, type)
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(NOTIFICATION_ID, notification, 0)
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
+            true
         } catch (e: Exception) {
-            VoiceStateBus.appendLog("Foreground start warning: ${e.message}")
+            VoiceStateBus.appendLog("Foreground start failed: ${e.message}")
+            false
         }
     }
 
@@ -329,26 +345,31 @@ class LiveVoiceForegroundService : Service(), TextToSpeech.OnInitListener {
             scope.launch { handleSpeechFinished() }
             return
         }
-        val langTag = VoiceStateBus.telemetry.value.languageCode
-        val locale = when {
-            langTag.startsWith("en") -> Locale.US
-            else -> Locale("bn", "BD")
+        try {
+            val langTag = VoiceStateBus.telemetry.value.languageCode
+            val locale = when {
+                langTag.startsWith("en") -> Locale.US
+                else -> Locale("bn", "BD")
+            }
+            val langResult = tts?.setLanguage(locale)
+            if (langResult == TextToSpeech.LANG_MISSING_DATA || langResult == TextToSpeech.LANG_NOT_SUPPORTED) {
+                tts?.setLanguage(Locale("bn", "IN"))
+            }
+            tts?.setSpeechRate(VoiceStateBus.telemetry.value.ttsRate.coerceIn(0.7f, 1.4f))
+            tts?.setPitch(VoiceStateBus.telemetry.value.ttsPitch.coerceIn(0.7f, 1.5f))
+            VoiceStateBus.update {
+                it.copy(
+                    state = LiveVoiceState.SPEAKING,
+                    lastAiReply = clean,
+                    amplitude = 0.78f
+                )
+            }
+            val utteranceId = UUID.randomUUID().toString()
+            tts?.speak(clean, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+        } catch (e: Exception) {
+            VoiceStateBus.appendLog("TTS speak error: ${e.message}")
+            scope.launch { handleSpeechFinished() }
         }
-        val langResult = tts?.setLanguage(locale)
-        if (langResult == TextToSpeech.LANG_MISSING_DATA || langResult == TextToSpeech.LANG_NOT_SUPPORTED) {
-            tts?.setLanguage(Locale("bn", "IN"))
-        }
-        tts?.setSpeechRate(VoiceStateBus.telemetry.value.ttsRate)
-        tts?.setPitch(VoiceStateBus.telemetry.value.ttsPitch)
-        VoiceStateBus.update {
-            it.copy(
-                state = LiveVoiceState.SPEAKING,
-                lastAiReply = clean,
-                amplitude = 0.78f
-            )
-        }
-        val utteranceId = UUID.randomUUID().toString()
-        tts?.speak(clean, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
     }
 
     private fun handleSpeechFinished() {
@@ -377,10 +398,14 @@ class LiveVoiceForegroundService : Service(), TextToSpeech.OnInitListener {
     }
 
     private fun acquireWakeLock() {
-        if (wakeLock?.isHeld == true) return
-        val pm = getSystemService(POWER_SERVICE) as PowerManager
-        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "OmniPersona::LiveVoiceWakeLock")
-            .apply { acquire(60 * 60 * 1000L) }
+        try {
+            if (wakeLock?.isHeld == true) return
+            val pm = getSystemService(POWER_SERVICE) as? PowerManager ?: return
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "OmniPersona::LiveVoiceWakeLock")
+                .apply { acquire(60 * 60 * 1000L) }
+        } catch (e: Exception) {
+            VoiceStateBus.appendLog("WakeLock warning: ${e.message}")
+        }
     }
 
     private fun releaseWakeLock() {
@@ -393,21 +418,27 @@ class LiveVoiceForegroundService : Service(), TextToSpeech.OnInitListener {
 
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                getString(R.string.voice_channel_name),
-                NotificationManager.IMPORTANCE_LOW
-            ).apply {
-                description = getString(R.string.voice_channel_description)
+            try {
+                val channel = NotificationChannel(
+                    CHANNEL_ID,
+                    getString(R.string.voice_channel_name),
+                    NotificationManager.IMPORTANCE_LOW
+                ).apply {
+                    description = getString(R.string.voice_channel_description)
+                }
+                val nm = getSystemService(NotificationManager::class.java)
+                nm?.createNotificationChannel(channel)
+            } catch (_: Exception) {
             }
-            val nm = getSystemService(NotificationManager::class.java)
-            nm.createNotificationChannel(channel)
         }
     }
 
     private fun updateNotification() {
-        val nm = getSystemService(NotificationManager::class.java)
-        nm.notify(NOTIFICATION_ID, buildNotification())
+        try {
+            val nm = getSystemService(NotificationManager::class.java)
+            nm?.notify(NOTIFICATION_ID, buildNotification())
+        } catch (_: Exception) {
+        }
     }
 
     private fun buildNotification(): Notification {
@@ -431,7 +462,7 @@ class LiveVoiceForegroundService : Service(), TextToSpeech.OnInitListener {
         )
         val isMuted = VoiceStateBus.telemetry.value.isMuted
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_stat_omni)
             .setContentTitle(getString(R.string.voice_notification_title))
             .setContentText(if (isMuted) "Muted. Tap Resume to continue." else getString(R.string.voice_notification_text))
             .setOngoing(true)

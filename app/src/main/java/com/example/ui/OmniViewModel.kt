@@ -35,6 +35,7 @@ import com.example.service.LiveVoiceState
 import com.example.service.VoiceEvent
 import com.example.service.VoiceStateBus
 import com.example.service.VoiceTelemetry
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -108,6 +109,12 @@ class OmniViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _showSettings = MutableStateFlow(false)
     val showSettings: StateFlow<Boolean> = _showSettings.asStateFlow()
+
+    private val _apiTestStatus = MutableStateFlow<String?>(null)
+    val apiTestStatus: StateFlow<String?> = _apiTestStatus.asStateFlow()
+
+    private val _isTestingApi = MutableStateFlow(false)
+    val isTestingApi: StateFlow<Boolean> = _isTestingApi.asStateFlow()
 
     // File Studio editor state
     private val _studioFormat = MutableStateFlow(FileFormat.HTML)
@@ -186,24 +193,48 @@ class OmniViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun testApiConnection() {
+        if (_isTestingApi.value) return
+        viewModelScope.launch {
+            _isTestingApi.value = true
+            _apiTestStatus.value = "Testing connection..."
+            try {
+                val current = prefs.settings.first()
+                val (ok, msg) = aiRouter.testProviderConnection(current)
+                _apiTestStatus.value = if (ok) "OK: $msg" else "Error: $msg"
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                _apiTestStatus.value = "Error: ${e.localizedMessage ?: e.javaClass.simpleName}"
+            } finally {
+                _isTestingApi.value = false
+            }
+        }
+    }
+
     fun toggleMasterVoice() {
         val ctx = getApplication<Application>()
         val currentlyOn = VoiceStateBus.telemetry.value.isMasterSwitchOn
-        if (currentlyOn) {
-            elevenLabs.stopPlayback()
-            val intent = Intent(ctx, LiveVoiceForegroundService::class.java).apply {
-                action = LiveVoiceForegroundService.ACTION_STOP
-            }
-            ctx.startService(intent)
-        } else {
-            val intent = Intent(ctx, LiveVoiceForegroundService::class.java).apply {
-                action = LiveVoiceForegroundService.ACTION_START
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                ctx.startForegroundService(intent)
-            } else {
+        try {
+            if (currentlyOn) {
+                elevenLabs.stopPlayback()
+                val intent = Intent(ctx, LiveVoiceForegroundService::class.java).apply {
+                    action = LiveVoiceForegroundService.ACTION_STOP
+                }
                 ctx.startService(intent)
+            } else {
+                val intent = Intent(ctx, LiveVoiceForegroundService::class.java).apply {
+                    action = LiveVoiceForegroundService.ACTION_START
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    ctx.startForegroundService(intent)
+                } else {
+                    ctx.startService(intent)
+                }
             }
+        } catch (e: Exception) {
+            _statusBanner.value = "Voice service error: ${e.localizedMessage ?: "permission required"}"
+            VoiceStateBus.update { it.copy(isMasterSwitchOn = false, state = LiveVoiceState.OFF) }
         }
     }
 
@@ -232,71 +263,79 @@ class OmniViewModel(application: Application) : AndroidViewModel(application) {
         if (text.isBlank()) return
 
         viewModelScope.launch {
-            val currentSettings = prefs.settings.first()
-            val persona = currentSettings.persona
+            try {
+                val currentSettings = prefs.settings.first()
+                val persona = currentSettings.persona
 
-            repository.addMessage("user", persona.key, _liveMood.value, text, fromVoice)
-            VoiceStateBus.update { it.copy(lastHeardText = text, state = LiveVoiceState.THINKING) }
+                repository.addMessage("user", persona.key, _liveMood.value, text, fromVoice)
+                VoiceStateBus.update { it.copy(lastHeardText = text, state = LiveVoiceState.THINKING) }
 
-            // 1. Check instant background OS commands first
-            val osCmd = OsCommandDispatcher.tryDispatch(getApplication(), text)
-            if (osCmd.handled) {
-                if (osCmd.newTheme != null) {
-                    prefs.update { it.copy(themePreset = osCmd.newTheme, customAccentHex = "") }
+                // 1. Check instant background OS commands first
+                val osCmd = OsCommandDispatcher.tryDispatch(getApplication(), text)
+                if (osCmd.handled) {
+                    if (osCmd.newTheme != null) {
+                        prefs.update { it.copy(themePreset = osCmd.newTheme, customAccentHex = "") }
+                    }
+                    repository.addMessage("ai", persona.key, _liveMood.value, osCmd.confirmationSpeech, fromVoice)
+                    VoiceStateBus.update { it.copy(lastAiReply = osCmd.confirmationSpeech) }
+                    speakReply(osCmd.confirmationSpeech, currentSettings, fromVoice)
+                    return@launch
                 }
-                repository.addMessage("ai", persona.key, _liveMood.value, osCmd.confirmationSpeech, fromVoice)
-                VoiceStateBus.update { it.copy(lastAiReply = osCmd.confirmationSpeech) }
-                speakReply(osCmd.confirmationSpeech, currentSettings, fromVoice)
-                return@launch
-            }
 
-            // 2. Call active AI provider
-            _isThinking.value = true
-            val memSummary = memories.value.take(6).joinToString("; ") { "${it.category}: ${it.content}" }
-            val recent = messages.value.takeLast(6).map { it.sender to it.text }
-            val result = aiRouter.generateReply(
-                userMessage = text,
-                settings = currentSettings,
-                memorySummary = memSummary,
-                extraBuckets = emotionBuckets.value,
-                recentContext = recent
-            )
-            _isThinking.value = false
-
-            if (!result.extractedName.isNullOrBlank()) {
-                prefs.update { it.copy(userName = result.extractedName) }
-                repository.addMemory("name", "ব্যবহারকারীর নাম: ${result.extractedName}")
-            }
-
-            _liveMood.value = result.newMood
-            repository.addMessage("ai", persona.key, result.newMood, result.text, fromVoice)
-            VoiceStateBus.update {
-                it.copy(
-                    lastAiReply = result.text,
-                    turnCount = if (!fromVoice) it.turnCount + 1 else it.turnCount
+                // 2. Call active AI provider
+                _isThinking.value = true
+                val memSummary = memories.value.take(6).joinToString("; ") { "${it.category}: ${it.content}" }
+                val recent = messages.value.takeLast(6).map { it.sender to it.text }
+                val result = aiRouter.generateReply(
+                    userMessage = text,
+                    settings = currentSettings,
+                    memorySummary = memSummary,
+                    extraBuckets = emotionBuckets.value,
+                    recentContext = recent
                 )
-            }
 
-            if (_wsConnected.value) {
-                wsClient.sendVoiceUtterance(
-                    sessionId = "omni_sess_01",
-                    personaKey = persona.key,
-                    mood = result.newMood,
-                    language = currentSettings.languageCode,
-                    userName = result.extractedName ?: currentSettings.userName,
-                    turnNumber = voiceTelemetry.value.turnCount,
-                    text = text
-                )
-            }
+                if (!result.extractedName.isNullOrBlank()) {
+                    prefs.update { it.copy(userName = result.extractedName) }
+                    repository.addMemory("name", "ব্যবহারকারীর নাম: ${result.extractedName}")
+                }
 
-            if (result.errorNote != null) {
-                _statusBanner.value = "${result.providerUsed}: ${result.errorNote}"
-            }
+                _liveMood.value = result.newMood
+                repository.addMessage("ai", persona.key, result.newMood, result.text, fromVoice)
+                VoiceStateBus.update {
+                    it.copy(
+                        lastAiReply = result.text,
+                        turnCount = if (!fromVoice) it.turnCount + 1 else it.turnCount
+                    )
+                }
 
-            if (fromVoice || voiceTelemetry.value.isMasterSwitchOn) {
-                speakReply(result.text, currentSettings, resume = voiceTelemetry.value.isMasterSwitchOn)
-            } else {
+                if (_wsConnected.value) {
+                    wsClient.sendVoiceUtterance(
+                        sessionId = "omni_sess_01",
+                        personaKey = persona.key,
+                        mood = result.newMood,
+                        language = currentSettings.languageCode,
+                        userName = result.extractedName ?: currentSettings.userName,
+                        turnNumber = voiceTelemetry.value.turnCount,
+                        text = text
+                    )
+                }
+
+                if (result.errorNote != null) {
+                    _statusBanner.value = "${result.providerUsed}: ${result.errorNote}"
+                }
+
+                if (fromVoice || voiceTelemetry.value.isMasterSwitchOn) {
+                    speakReply(result.text, currentSettings, resume = voiceTelemetry.value.isMasterSwitchOn)
+                } else {
+                    VoiceStateBus.update { it.copy(state = LiveVoiceState.OFF) }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                _statusBanner.value = "Error: ${e.localizedMessage ?: "Unexpected error"}"
                 VoiceStateBus.update { it.copy(state = LiveVoiceState.OFF) }
+            } finally {
+                _isThinking.value = false
             }
         }
     }
@@ -327,9 +366,12 @@ class OmniViewModel(application: Application) : AndroidViewModel(application) {
 
     private suspend fun speakReply(text: String, s: OmniSettings, resume: Boolean) {
         if (s.voiceEngine == VoiceEngine.ELEVENLABS) {
-            elevenLabs.speakWithFallback(text, s, resume)
+            val (_, err) = elevenLabs.speakWithFallback(text, s, resume)
+            if (!err.isNullOrBlank()) {
+                _statusBanner.value = err
+            }
         } else {
-            VoiceStateBus.emit(VoiceEvent.SpeakRequest(text, resume))
+            elevenLabs.speakLocalFallback(text, s, resume)
         }
     }
 
@@ -611,7 +653,7 @@ class OmniViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         super.onCleared()
-        elevenLabs.stopPlayback()
+        elevenLabs.shutdown()
         wsClient.disconnect()
     }
 

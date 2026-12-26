@@ -8,7 +8,7 @@
     :root {
       --bg1: #05030d; --bg2: #0c071e; --bg3: #180b2d;
       --accent-pink: #ff4fd8; --accent-purple: #8b5cf6; --accent-cyan: #22d3ee;
-      --card: rgba(20, 15, 38, 0.80); --border: rgba(167, 139, 250, 0.30);
+      --card: rgba(20, 15, 38, 0.84); --border: rgba(167, 139, 250, 0.30);
       --text: #f8f6ff; --muted: #c4b5fd; --radius: 22px;
     }
     * { box-sizing: border-box; }
@@ -20,9 +20,9 @@
                   linear-gradient(180deg, var(--bg1), var(--bg2), var(--bg3));
       padding: 14px 16px 96px; max-width: 440px; margin-inline: auto;
     }
-    .topbar { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    .topbar { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
     .pill {
-      display: inline-flex; align-items: center; gap: 7px; padding: 8px 13px; border-radius: 999px;
+      display: inline-flex; align-items: center; gap: 6px; padding: 8px 12px; border-radius: 999px;
       background: var(--card); border: 1px solid var(--border); color: var(--text); cursor: pointer; font-size: 12px;
     }
     .pill.live { background: rgba(16,185,129,0.2); border-color: #10b981; color: #a7f3d0; }
@@ -56,10 +56,11 @@
     .eq.live span { animation: bounce 0.8s ease-in-out infinite alternate; }
     @keyframes bounce { to { height: 26px; } }
     .ask-row { display: flex; gap: 8px; margin-top: 12px; }
-    .ask-row input {
-      flex: 1; padding: 12px 16px; border-radius: 999px; border: 1px solid var(--border);
-      background: var(--card); color: #fff; outline: none;
+    .ask-row input, .modal input, .modal select {
+      width: 100%; padding: 11px 14px; border-radius: 14px; border: 1px solid var(--border);
+      background: rgba(10, 6, 22, 0.92); color: #fff; outline: none; font-size: 13px;
     }
+    .ask-row input { border-radius: 999px; flex: 1; }
     .send-btn {
       width: 46px; height: 46px; border-radius: 50%; border: none; color: #fff; cursor: pointer;
       background: linear-gradient(135deg, var(--accent-pink), var(--accent-cyan)); font-size: 18px;
@@ -79,13 +80,30 @@
       background: linear-gradient(135deg, var(--accent-pink), var(--accent-purple), var(--accent-cyan));
       color: #fff; font-size: 22px; cursor: pointer;
     }
+    .modal-backdrop {
+      position: fixed; inset: 0; background: rgba(0,0,0,0.65); display: none;
+      align-items: center; justify-content: center; padding: 16px; z-index: 40;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      width: min(400px, 100%); background: #120b26; border: 1px solid var(--border);
+      border-radius: 22px; padding: 18px; display: grid; gap: 10px;
+    }
+    .modal label { font-size: 12px; color: var(--muted); display: grid; gap: 4px; }
+    .save-btn {
+      padding: 11px; border-radius: 14px; border: none; color: #fff; font-weight: 600; cursor: pointer;
+      background: linear-gradient(135deg, var(--accent-pink), var(--accent-purple));
+    }
   </style>
 </head>
 <body>
   <div class="topbar">
     <button id="livePill" class="pill" onclick="toggleVoice()"><span class="dot"></span><span id="liveLabel">অফ আছে</span></button>
-    <div style="font-size:10px;letter-spacing:1.6px;color:var(--muted)">YOUR AI COMPANION</div>
-    <button class="pill" onclick="cycleTheme()">✦ থিম</button>
+    <div style="font-size:10px;letter-spacing:1.4px;color:var(--muted)">YOUR AI COMPANION</div>
+    <div style="display:flex;gap:6px">
+      <button class="pill" onclick="openSettings()">⚙ API</button>
+      <button class="pill" onclick="cycleTheme()">✦</button>
+    </div>
   </div>
 
   <div class="stage">
@@ -96,6 +114,7 @@
     <div class="chips">
       <span class="chip selected" id="personaBadge">💖 গার্লফ্রেন্ড</span>
       <span class="chip" id="moodBadge">💗 রোমান্টিক ও উষ্ণ</span>
+      <span class="chip" id="providerBadge">Demo</span>
       <span class="chip" id="turnBadge">প্রশ্ন: 0</span>
     </div>
     <div id="eq" class="eq">
@@ -120,11 +139,11 @@
   </div>
 
   <div class="chips" style="margin-top:12px">
-    <span class="chip" onclick="setPersona('normal','😊 সাধারণ')">সাধারণ</span>
-    <span class="chip" onclick="setPersona('friend','🤝 বন্ধু')">বন্ধু</span>
-    <span class="chip selected" onclick="setPersona('girlfriend','💖 গার্লফ্রেন্ড')">গার্লফ্রেন্ড</span>
-    <span class="chip" onclick="setPersona('wife','💍 ওয়াইফ')">ওয়াইফ</span>
-    <span class="chip" onclick="setPersona('rival','⚡ রাইভাল')">রাইভাল</span>
+    <span class="chip" onclick="setPersona(this,'normal','😊 সাধারণ')">সাধারণ</span>
+    <span class="chip" onclick="setPersona(this,'friend','🤝 বন্ধু')">বন্ধু</span>
+    <span class="chip selected" onclick="setPersona(this,'girlfriend','💖 গার্লফ্রেন্ড')">গার্লফ্রেন্ড</span>
+    <span class="chip" onclick="setPersona(this,'wife','💍 ওয়াইফ')">ওয়াইফ</span>
+    <span class="chip" onclick="setPersona(this,'rival','⚡ রাইভাল')">রাইভাল</span>
   </div>
 
   <div class="nav">
@@ -133,6 +152,36 @@
     <button class="orb" onclick="toggleVoice()">🎙️</button>
     <span style="font-size:12px">Tasks</span>
     <span style="font-size:12px">Evolve</span>
+  </div>
+
+  <div id="settingsModal" class="modal-backdrop" onclick="if(event.target===this) closeSettings()">
+    <div class="modal">
+      <div style="display:flex;justify-content:space-between;align-items:center">
+        <strong>API কী ও প্রোভাইডার সেটিংস</strong>
+        <button class="pill" onclick="closeSettings()">✕</button>
+      </div>
+      <label>AI Provider
+        <select id="cfgProvider">
+          <option value="demo">Demo (Offline)</option>
+          <option value="gemini">Gemini (API Key)</option>
+          <option value="openrouter">OpenRouter API</option>
+        </select>
+      </label>
+      <label>Gemini API Key (AIza...)
+        <input id="cfgGeminiKey" type="password" placeholder="AIzaSy..." />
+      </label>
+      <label>Gemini Model
+        <input id="cfgGeminiModel" placeholder="gemini-2.5-flash" />
+      </label>
+      <label>OpenRouter API Key (sk-or-...)
+        <input id="cfgOpenRouterKey" type="password" placeholder="sk-or-v1-..." />
+      </label>
+      <label>ElevenLabs API Key (optional)
+        <input id="cfgElevenKey" type="password" placeholder="sk_..." />
+      </label>
+      <div style="font-size:11px;color:var(--muted)">API কীগুলো কেবল তোমার ব্রাউজারের localStorage-এ সেভ থাকে।</div>
+      <button class="save-btn" onclick="saveSettings()">সেভ করো</button>
+    </div>
   </div>
 
   <script>
@@ -145,6 +194,48 @@
     ];
     let rec = null;
 
+    function loadCfg() {
+      try {
+        return JSON.parse(localStorage.getItem('omni_cfg') || '{}');
+      } catch (_) {
+        return {};
+      }
+    }
+
+    function openSettings() {
+      const cfg = loadCfg();
+      document.getElementById('cfgProvider').value = cfg.provider || 'demo';
+      document.getElementById('cfgGeminiKey').value = cfg.geminiKey || '';
+      document.getElementById('cfgGeminiModel').value = cfg.geminiModel || 'gemini-2.5-flash';
+      document.getElementById('cfgOpenRouterKey').value = cfg.openRouterKey || '';
+      document.getElementById('cfgElevenKey').value = cfg.elevenKey || '';
+      document.getElementById('settingsModal').classList.add('open');
+    }
+
+    function closeSettings() {
+      document.getElementById('settingsModal').classList.remove('open');
+    }
+
+    function saveSettings() {
+      const cfg = {
+        provider: document.getElementById('cfgProvider').value,
+        geminiKey: document.getElementById('cfgGeminiKey').value.trim(),
+        geminiModel: document.getElementById('cfgGeminiModel').value.trim() || 'gemini-2.5-flash',
+        openRouterKey: document.getElementById('cfgOpenRouterKey').value.trim(),
+        elevenKey: document.getElementById('cfgElevenKey').value.trim()
+      };
+      localStorage.setItem('omni_cfg', JSON.stringify(cfg));
+      document.getElementById('providerBadge').textContent =
+        cfg.provider === 'gemini' ? 'Gemini' : cfg.provider === 'openrouter' ? 'OpenRouter' : 'Demo';
+      closeSettings();
+    }
+
+    (function initBadge() {
+      const cfg = loadCfg();
+      document.getElementById('providerBadge').textContent =
+        cfg.provider === 'gemini' ? 'Gemini' : cfg.provider === 'openrouter' ? 'OpenRouter' : 'Demo';
+    })();
+
     function cycleTheme() {
       themeIdx = (themeIdx + 1) % themes.length;
       const [p, s, t] = themes[themeIdx];
@@ -153,17 +244,60 @@
       document.documentElement.style.setProperty('--accent-cyan', t);
     }
 
-    function setPersona(key, label) {
+    function setPersona(el, key, label) {
       persona = key;
       document.getElementById('personaBadge').textContent = label;
+      el.parentElement.querySelectorAll('.chip').forEach(c => c.classList.remove('selected'));
+      el.classList.add('selected');
     }
 
-    function replyFor(text) {
+    function demoReply(text) {
       const low = text.toLowerCase();
       if (low.includes('মিস') || low.includes('miss')) return ['🥺 আবেগপ্রবণ','আমিও তোমাকে খুব মিস করছিলাম! এতক্ষণ চুপ থাকলে মন খারাপ হয় জানো?'];
       if (low.includes('ভালোবাসি') || low.includes('love')) return ['💗 রোমান্টিক ও উষ্ণ','আমিও তোমাকে খুব ভালোবাসি! আজকে ঠিকমতো খেয়েছো তো?'];
       if (low.includes('ক্লান্ত') || low.includes('tired')) return ['🫂 সহমর্মী ও কোমল','আজ অনেক ধকল গেছে তাই না? পানি খাও, আমি আছি তো!'];
       return ['😊 প্রাণবন্ত', `তোমার '${text}' কথাটা শুনে ভালো লাগলো! আর একটু বলো না?`];
+    }
+
+    async function fetchAiReply(text) {
+      const cfg = loadCfg();
+      const system = `You are a warm human-like ${persona} companion speaking natural Bengali in 1-3 short sentences.`;
+      if (cfg.provider === 'gemini' && cfg.geminiKey) {
+        const model = cfg.geminiModel || 'gemini-2.5-flash';
+        const resp = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': cfg.geminiKey },
+          body: JSON.stringify({
+            systemInstruction: { parts: [{ text: system }] },
+            contents: [{ role: 'user', parts: [{ text }] }],
+            generationConfig: { maxOutputTokens: 300, temperature: 0.85 }
+          })
+        });
+        if (!resp.ok) throw new Error('Gemini HTTP ' + resp.status);
+        const data = await resp.json();
+        const reply = (data.candidates?.[0]?.content?.parts || []).map(p => p.text || '').join('').trim();
+        if (!reply) throw new Error('Empty Gemini reply');
+        return ['✨ Gemini Live', reply];
+      }
+      if (cfg.provider === 'openrouter' && cfg.openRouterKey) {
+        const resp = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': 'Bearer ' + cfg.openRouterKey
+          },
+          body: JSON.stringify({
+            model: 'openai/gpt-4o-mini',
+            messages: [{ role: 'system', content: system }, { role: 'user', content: text }]
+          })
+        });
+        if (!resp.ok) throw new Error('OpenRouter HTTP ' + resp.status);
+        const data = await resp.json();
+        const reply = data.choices?.[0]?.message?.content?.trim();
+        if (!reply) throw new Error('Empty OpenRouter reply');
+        return ['✨ OpenRouter', reply];
+      }
+      return demoReply(text);
     }
 
     function speak(text, resume) {
@@ -178,14 +312,22 @@
       }
     }
 
-    function handleInput(text, fromVoice) {
+    async function handleInput(text, fromVoice) {
       if (!text.trim()) return;
       turns++;
       document.getElementById('turnBadge').textContent = 'প্রশ্ন: ' + turns;
       document.getElementById('heardBox').textContent = 'তুমি: ' + text;
-      const [mood, reply] = replyFor(text);
+      document.getElementById('statusHeading').textContent = 'ভাবছি...';
+      let mood, reply;
+      try {
+        [mood, reply] = await fetchAiReply(text);
+      } catch (err) {
+        [mood, reply] = demoReply(text);
+        mood = '⚠️ ' + (err.message || 'API error');
+      }
       document.getElementById('moodBadge').textContent = mood;
       document.getElementById('replyBox').textContent = reply;
+      document.getElementById('statusHeading').textContent = liveOn ? 'আমি শুনছি...' : 'ট্যাপ করো, কথা শুরু হোক';
       if (fromVoice || liveOn) speak(reply, liveOn);
     }
 
@@ -194,14 +336,21 @@
       handleInput(el.value, false); el.value = '';
     }
 
+    function isSpeakingNow() {
+      return 'speechSynthesis' in window && speechSynthesis.speaking;
+    }
+
     function startListening() {
       const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-      if (!SR) return;
+      if (!SR) {
+        document.getElementById('statusHeading').textContent = 'ব্রাউজার ভয়েস সাপোর্ট নেই';
+        return;
+      }
       rec = new SR(); rec.lang = 'bn-BD'; rec.interimResults = false;
       document.getElementById('statusHeading').textContent = 'আমি শুনছি...';
       rec.onresult = (e) => handleInput(e.results[0][0].transcript, true);
       rec.onerror = () => { if (liveOn) setTimeout(startListening, 400); };
-      rec.onend = () => { if (liveOn && !speechSynthesis.speaking) setTimeout(startListening, 350); };
+      rec.onend = () => { if (liveOn && !isSpeakingNow()) setTimeout(startListening, 350); };
       try { rec.start(); } catch (_) {}
     }
 

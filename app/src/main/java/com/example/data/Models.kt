@@ -166,13 +166,15 @@ enum class ThemePreset(
 }
 
 enum class AiProvider(val key: String, val label: String, val shortBadge: String) {
-    GEMINI_LIVE("gemini", "Gemini (Built-in)", "Gemini"),
-    DEMO("demo", "Demo Emotional Engine", "Demo"),
+    DEMO("demo", "Demo (Offline)", "Demo"),
+    GEMINI_API_KEY("gemini_key", "Gemini (API Key)", "Gemini Key"),
+    GEMINI_LIVE("gemini", "Gemini (Firebase)", "Gemini"),
     OPENROUTER("openrouter", "OpenRouter API", "OpenRouter"),
-    CLAUDE_PROXY("claude", "Claude (via Server)", "Claude");
+    CLAUDE_DIRECT("claude_key", "Claude (API Key)", "Claude"),
+    CLAUDE_PROXY("claude", "Claude (Server Proxy)", "Proxy");
 
     companion object {
-        fun fromKey(key: String): AiProvider = entries.firstOrNull { it.key == key } ?: GEMINI_LIVE
+        fun fromKey(key: String): AiProvider = entries.firstOrNull { it.key == key } ?: DEMO
     }
 }
 
@@ -215,10 +217,14 @@ data class OmniSettings(
     val userName: String = "বন্ধু",
     val persona: PersonaId = PersonaId.GIRLFRIEND,
     val themePreset: ThemePreset = ThemePreset.AURORA_NEON,
-    val provider: AiProvider = AiProvider.GEMINI_LIVE,
+    val provider: AiProvider = AiProvider.DEMO,
     val voiceEngine: VoiceEngine = VoiceEngine.ANDROID_TTS,
+    val geminiApiKey: String = "",
+    val geminiModel: String = "gemini-2.5-flash",
     val openRouterKey: String = "",
     val openRouterModel: String = "openai/gpt-4o-mini",
+    val claudeApiKey: String = "",
+    val claudeModel: String = "claude-sonnet-4-20250514",
     val elevenLabsKey: String = "",
     val elevenLabsVoiceId: String = "21m00Tcm4TlvDq8ikWAM",
     val elevenLabsModel: String = "eleven_multilingual_v2",

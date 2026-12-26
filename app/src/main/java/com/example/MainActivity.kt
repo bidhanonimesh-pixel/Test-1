@@ -1,6 +1,7 @@
 package com.example
 
 import android.Manifest
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -25,6 +26,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
@@ -94,6 +97,8 @@ private fun OmniPersonaApp(viewModel: OmniViewModel) {
     val wsConnected by viewModel.wsConnected.collectAsStateWithLifecycle()
     val wsStatus by viewModel.wsStatus.collectAsStateWithLifecycle()
     val showSettings by viewModel.showSettings.collectAsStateWithLifecycle()
+    val apiTestStatus by viewModel.apiTestStatus.collectAsStateWithLifecycle()
+    val isTestingApi by viewModel.isTestingApi.collectAsStateWithLifecycle()
     val banner by viewModel.statusBanner.collectAsStateWithLifecycle()
     val studioFormat by viewModel.studioFormat.collectAsStateWithLifecycle()
     val studioFileName by viewModel.studioFileName.collectAsStateWithLifecycle()
@@ -101,6 +106,16 @@ private fun OmniPersonaApp(viewModel: OmniViewModel) {
     val evolvePatchCode by viewModel.evolvePatchCode.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
+    val uiScope = rememberCoroutineScope()
+    val safeOpenSettings: (Intent) -> Unit = { intent ->
+        try {
+            context.startActivity(intent)
+        } catch (_: ActivityNotFoundException) {
+            uiScope.launch { snackbarHostState.showSnackbar("এই ডিভাইসে সেটিংস পেজটি পাওয়া যায়নি") }
+        } catch (e: Exception) {
+            uiScope.launch { snackbarHostState.showSnackbar("সেটিংস খুলতে সমস্যা হয়েছে: ${e.localizedMessage ?: "error"}") }
+        }
+    }
     LaunchedEffect(banner) {
         if (!banner.isNullOrBlank()) {
             snackbarHostState.showSnackbar(banner!!)
@@ -242,10 +257,10 @@ private fun OmniPersonaApp(viewModel: OmniViewModel) {
                         savedFiles = files,
                         onToggleOverlay = { viewModel.toggleFloatingOrb() },
                         onOpenAccessibilitySettings = {
-                            context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                            safeOpenSettings(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
                         },
                         onOpenOverlaySettings = {
-                            context.startActivity(
+                            safeOpenSettings(
                                 Intent(
                                     Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
                                     Uri.parse("package:${context.packageName}")
@@ -253,7 +268,7 @@ private fun OmniPersonaApp(viewModel: OmniViewModel) {
                             )
                         },
                         onOpenKeyboardSettings = {
-                            context.startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))
+                            safeOpenSettings(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))
                         },
                         onAnswerCall = { OmniCallService.answerRingingCall(context) },
                         onEndCall = { OmniCallService.endCurrentCall(context) },
@@ -301,8 +316,11 @@ private fun OmniPersonaApp(viewModel: OmniViewModel) {
         if (showSettings) {
             SettingsBottomSheet(
                 settings = settings,
+                apiTestStatus = apiTestStatus,
+                isTestingApi = isTestingApi,
                 onDismiss = { viewModel.setShowSettings(false) },
                 onUpdateSettings = { viewModel.updateSettings(it) },
+                onTestApi = { viewModel.testApiConnection() },
                 onTestVoice = { viewModel.testVoiceSample() }
             )
         }
