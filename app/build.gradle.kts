@@ -8,9 +8,11 @@ plugins {
   alias(libs.plugins.google.services)
 }
 
+val compileSdkApi = providers.gradleProperty("androidCompileSdk").orNull?.toInt() ?: 37
+
 android {
   namespace = "com.example"
-  compileSdk { version = release(37) { minorApiLevel = 0 } }
+  compileSdk { version = release(compileSdkApi) { minorApiLevel = 0 } }
 
   defaultConfig {
     applicationId = "com.aistudio.omnipersona.kxqvzm"
