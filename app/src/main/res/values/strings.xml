@@ -1,0 +1,25 @@
+<resources>
+    <string name="app_name">OmniPersona AI</string>
+    <string name="accessibility_service_label">OmniPersona AI Screen &amp; Control</string>
+    <string name="accessibility_service_description">Allows OmniPersona AI (with your permission) to read active screen elements, tap buttons, scroll, and type replies inside other apps on voice command.</string>
+    <string name="ime_label">OmniPersona AI Keyboard</string>
+    <string name="ime_subtype_bengali">বাংলা (OmniPersona)</string>
+    <string name="ime_subtype_english">English (OmniPersona)</string>
+    <string name="voice_channel_name">Live Voice Companion</string>
+    <string name="voice_channel_description">Keeps continuous hands-free voice listening active in the background with a one-tap Stop control.</string>
+    <string name="voice_notification_title">OmniPersona AI • LIVE</string>
+    <string name="voice_notification_text">Listening hands-free in background. Tap Stop to turn off.</string>
+    <string name="voice_action_stop">Stop</string>
+    <string name="voice_action_mute">Mute</string>
+    <string name="voice_action_resume">Resume</string>
+    <string name="top_bar_title">YOUR AI COMPANION</string>
+    <string name="status_live">শুনছি (LIVE)</string>
+    <string name="status_off">অফ আছে</string>
+    <string name="status_thinking">ভাবছি...</string>
+    <string name="status_speaking">কথা বলছি...</string>
+    <string name="ask_placeholder">Ask me anything...</string>
+    <string name="nav_home">Home</string>
+    <string name="nav_chat">Chat</string>
+    <string name="nav_tasks">Tasks</string>
+    <string name="nav_evolve">Evolve</string>
+</resources>

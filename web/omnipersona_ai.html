@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="bn">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>OmniPersona AI — Voice-First Companion</title>
+  <style>
+    :root {
+      --bg1: #05030d; --bg2: #0c071e; --bg3: #180b2d;
+      --accent-pink: #ff4fd8; --accent-purple: #8b5cf6; --accent-cyan: #22d3ee;
+      --card: rgba(20, 15, 38, 0.80); --border: rgba(167, 139, 250, 0.30);
+      --text: #f8f6ff; --muted: #c4b5fd; --radius: 22px;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; min-height: 100vh; color: var(--text);
+      font-family: 'Noto Sans Bengali', system-ui, sans-serif;
+      background: radial-gradient(circle at 20% 10%, rgba(255,79,216,0.16), transparent 45%),
+                  radial-gradient(circle at 80% 18%, rgba(34,211,238,0.14), transparent 42%),
+                  linear-gradient(180deg, var(--bg1), var(--bg2), var(--bg3));
+      padding: 14px 16px 96px; max-width: 440px; margin-inline: auto;
+    }
+    .topbar { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    .pill {
+      display: inline-flex; align-items: center; gap: 7px; padding: 8px 13px; border-radius: 999px;
+      background: var(--card); border: 1px solid var(--border); color: var(--text); cursor: pointer; font-size: 12px;
+    }
+    .pill.live { background: rgba(16,185,129,0.2); border-color: #10b981; color: #a7f3d0; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: #6b7280; }
+    .pill.live .dot { background: #10b981; box-shadow: 0 0 10px #10b981; }
+    .stage { text-align: center; margin-top: 14px; }
+    .ring-btn {
+      width: 156px; height: 156px; border-radius: 50%; margin: 12px auto; border: none; cursor: pointer;
+      background: conic-gradient(var(--accent-pink), var(--accent-purple), var(--accent-cyan), var(--accent-pink));
+      padding: 10px; box-shadow: 0 0 38px rgba(139,92,246,0.45);
+      transition: transform .2s ease;
+    }
+    .ring-btn.active { animation: spin 3.2s linear infinite; }
+    .ring-inner {
+      width: 100%; height: 100%; border-radius: 50%; background: #0c071e;
+      display: grid; place-items: center; color: #fff; font-size: 38px;
+    }
+    @keyframes spin { from { filter: hue-rotate(0deg); } to { filter: hue-rotate(360deg); } }
+    .chips { display: flex; gap: 8px; overflow-x: auto; padding: 6px 0; justify-content: center; flex-wrap: wrap; }
+    .chip {
+      padding: 6px 12px; border-radius: 999px; background: rgba(139,92,246,0.16);
+      border: 1px solid var(--border); font-size: 12px; color: var(--muted); cursor: pointer;
+    }
+    .chip.selected { background: rgba(255,79,216,0.25); color: #fff; border-color: var(--accent-pink); }
+    .glass {
+      background: var(--card); border: 1px solid var(--border); border-radius: var(--radius);
+      padding: 14px; margin-top: 12px; backdrop-filter: blur(18px);
+    }
+    .eq { display: flex; justify-content: center; gap: 4px; height: 26px; align-items: center; margin: 6px 0; }
+    .eq span { width: 4px; height: 8px; border-radius: 99px; background: linear-gradient(var(--accent-cyan), var(--accent-pink)); transition: height .18s; }
+    .eq.live span { animation: bounce 0.8s ease-in-out infinite alternate; }
+    @keyframes bounce { to { height: 26px; } }
+    .ask-row { display: flex; gap: 8px; margin-top: 12px; }
+    .ask-row input {
+      flex: 1; padding: 12px 16px; border-radius: 999px; border: 1px solid var(--border);
+      background: var(--card); color: #fff; outline: none;
+    }
+    .send-btn {
+      width: 46px; height: 46px; border-radius: 50%; border: none; color: #fff; cursor: pointer;
+      background: linear-gradient(135deg, var(--accent-pink), var(--accent-cyan)); font-size: 18px;
+    }
+    .shortcuts { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 12px; }
+    .sc-card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 18px;
+      padding: 10px; text-align: left; font-size: 12px;
+    }
+    .nav {
+      position: fixed; bottom: 12px; left: 50%; transform: translateX(-50%); width: min(410px, calc(100% - 24px));
+      height: 60px; border-radius: 30px; background: rgba(18,12,35,0.92); border: 1px solid var(--border);
+      display: flex; align-items: center; justify-content: space-around; backdrop-filter: blur(18px);
+    }
+    .orb {
+      width: 56px; height: 56px; border-radius: 50%; transform: translateY(-16px); border: 2px solid #fff9;
+      background: linear-gradient(135deg, var(--accent-pink), var(--accent-purple), var(--accent-cyan));
+      color: #fff; font-size: 22px; cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <button id="livePill" class="pill" onclick="toggleVoice()"><span class="dot"></span><span id="liveLabel">অফ আছে</span></button>
+    <div style="font-size:10px;letter-spacing:1.6px;color:var(--muted)">YOUR AI COMPANION</div>
+    <button class="pill" onclick="cycleTheme()">✦ থিম</button>
+  </div>
+
+  <div class="stage">
+    <button id="micRing" class="ring-btn" onclick="toggleVoice()">
+      <div class="ring-inner" id="micGlyph">🎙️</div>
+    </button>
+    <h2 id="statusHeading" style="margin:6px 0">ট্যাপ করো, কথা শুরু হোক</h2>
+    <div class="chips">
+      <span class="chip selected" id="personaBadge">💖 গার্লফ্রেন্ড</span>
+      <span class="chip" id="moodBadge">💗 রোমান্টিক ও উষ্ণ</span>
+      <span class="chip" id="turnBadge">প্রশ্ন: 0</span>
+    </div>
+    <div id="eq" class="eq">
+      <span></span><span></span><span></span><span></span><span></span><span></span><span></span>
+    </div>
+  </div>
+
+  <div class="glass">
+    <div id="heardBox" style="font-size:13px;color:var(--muted)">তুমি: মাইক রিং-এ একবার ট্যাপ করো।</div>
+    <div id="replyBox" style="margin-top:6px;font-size:15px">💖 আমি প্রস্তুত আছি—তোমার মন যা বলছে বলে ফেলো!</div>
+  </div>
+
+  <div class="ask-row">
+    <input id="askInput" placeholder="Ask me anything..." onkeydown="if(event.key==='Enter') sendText()" />
+    <button class="send-btn" onclick="sendText()">➤</button>
+  </div>
+
+  <div class="shortcuts">
+    <div class="sc-card"><strong>Chat</strong><br><span style="color:var(--muted)">পার্সোনালিটি</span></div>
+    <div class="sc-card"><strong>Create</strong><br><span style="color:var(--muted)">ছবি ও ফাইল</span></div>
+    <div class="sc-card"><strong>Control</strong><br><span style="color:var(--muted)">ব্যাকগ্রাউন্ড টাস্ক</span></div>
+  </div>
+
+  <div class="chips" style="margin-top:12px">
+    <span class="chip" onclick="setPersona('normal','😊 সাধারণ')">সাধারণ</span>
+    <span class="chip" onclick="setPersona('friend','🤝 বন্ধু')">বন্ধু</span>
+    <span class="chip selected" onclick="setPersona('girlfriend','💖 গার্লফ্রেন্ড')">গার্লফ্রেন্ড</span>
+    <span class="chip" onclick="setPersona('wife','💍 ওয়াইফ')">ওয়াইফ</span>
+    <span class="chip" onclick="setPersona('rival','⚡ রাইভাল')">রাইভাল</span>
+  </div>
+
+  <div class="nav">
+    <span style="font-size:12px">Home</span>
+    <span style="font-size:12px">Chat</span>
+    <button class="orb" onclick="toggleVoice()">🎙️</button>
+    <span style="font-size:12px">Tasks</span>
+    <span style="font-size:12px">Evolve</span>
+  </div>
+
+  <script>
+    let liveOn = false, turns = 0, persona = 'girlfriend', themeIdx = 0;
+    const themes = [
+      ['#ff4fd8','#8b5cf6','#22d3ee'],
+      ['#10b981','#06b6d4','#34d399'],
+      ['#fbbf24','#f59e0b','#fde68a'],
+      ['#fb7185','#e11d48','#fb923c']
+    ];
+    let rec = null;
+
+    function cycleTheme() {
+      themeIdx = (themeIdx + 1) % themes.length;
+      const [p, s, t] = themes[themeIdx];
+      document.documentElement.style.setProperty('--accent-pink', p);
+      document.documentElement.style.setProperty('--accent-purple', s);
+      document.documentElement.style.setProperty('--accent-cyan', t);
+    }
+
+    function setPersona(key, label) {
+      persona = key;
+      document.getElementById('personaBadge').textContent = label;
+    }
+
+    function replyFor(text) {
+      const low = text.toLowerCase();
+      if (low.includes('মিস') || low.includes('miss')) return ['🥺 আবেগপ্রবণ','আমিও তোমাকে খুব মিস করছিলাম! এতক্ষণ চুপ থাকলে মন খারাপ হয় জানো?'];
+      if (low.includes('ভালোবাসি') || low.includes('love')) return ['💗 রোমান্টিক ও উষ্ণ','আমিও তোমাকে খুব ভালোবাসি! আজকে ঠিকমতো খেয়েছো তো?'];
+      if (low.includes('ক্লান্ত') || low.includes('tired')) return ['🫂 সহমর্মী ও কোমল','আজ অনেক ধকল গেছে তাই না? পানি খাও, আমি আছি তো!'];
+      return ['😊 প্রাণবন্ত', `তোমার '${text}' কথাটা শুনে ভালো লাগলো! আর একটু বলো না?`];
+    }
+
+    function speak(text, resume) {
+      document.getElementById('statusHeading').textContent = 'কথা বলছি...';
+      if ('speechSynthesis' in window) {
+        const u = new SpeechSynthesisUtterance(text);
+        u.lang = 'bn-BD';
+        u.onend = () => { if (liveOn && resume) startListening(); };
+        speechSynthesis.cancel(); speechSynthesis.speak(u);
+      } else if (liveOn && resume) {
+        setTimeout(startListening, 600);
+      }
+    }
+
+    function handleInput(text, fromVoice) {
+      if (!text.trim()) return;
+      turns++;
+      document.getElementById('turnBadge').textContent = 'প্রশ্ন: ' + turns;
+      document.getElementById('heardBox').textContent = 'তুমি: ' + text;
+      const [mood, reply] = replyFor(text);
+      document.getElementById('moodBadge').textContent = mood;
+      document.getElementById('replyBox').textContent = reply;
+      if (fromVoice || liveOn) speak(reply, liveOn);
+    }
+
+    function sendText() {
+      const el = document.getElementById('askInput');
+      handleInput(el.value, false); el.value = '';
+    }
+
+    function startListening() {
+      const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+      if (!SR) return;
+      rec = new SR(); rec.lang = 'bn-BD'; rec.interimResults = false;
+      document.getElementById('statusHeading').textContent = 'আমি শুনছি...';
+      rec.onresult = (e) => handleInput(e.results[0][0].transcript, true);
+      rec.onerror = () => { if (liveOn) setTimeout(startListening, 400); };
+      rec.onend = () => { if (liveOn && !speechSynthesis.speaking) setTimeout(startListening, 350); };
+      try { rec.start(); } catch (_) {}
+    }
+
+    function toggleVoice() {
+      liveOn = !liveOn;
+      document.getElementById('livePill').classList.toggle('live', liveOn);
+      document.getElementById('liveLabel').textContent = liveOn ? 'শুনছি (LIVE)' : 'অফ আছে';
+      document.getElementById('micRing').classList.toggle('active', liveOn);
+      document.getElementById('eq').classList.toggle('live', liveOn);
+      if (liveOn) startListening();
+      else {
+        if (rec) try { rec.stop(); } catch (_) {}
+        if ('speechSynthesis' in window) speechSynthesis.cancel();
+        document.getElementById('statusHeading').textContent = 'ট্যাপ করো, কথা শুরু হোক';
+      }
+    }
+  </script>
+</body>
+</html>

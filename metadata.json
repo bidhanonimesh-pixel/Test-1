@@ -1,0 +1,6 @@
+{
+  "name": "OmniPersona AI",
+  "description": "Autonomous Android OS voice companion with 8 emotional personas, continuous hands-free live voice, floating orb overlay, accessibility control, file studio, multi-agent hub, and self-evolving UI.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
